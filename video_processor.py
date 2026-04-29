@@ -673,6 +673,8 @@ class VideoProcessor:
 
       ffmpeg_command = [
         str(self.ffmpeg_path.get()),
+        # Input Options (must be before -i)
+        "-fflags", "+genpts",
         # General options
         "-i", src_file_path,
         # Filter options
@@ -712,6 +714,8 @@ class VideoProcessor:
     elif preset_choice == "Preset2: Fast":
       ffmpeg_command = [
         str(self.ffmpeg_path.get()),
+        # Input Options (must be before -i)
+        "-fflags", "+genpts",
         # General options
         "-i", src_file_path,
         # Filter options
@@ -745,6 +749,8 @@ class VideoProcessor:
       # Default to Preset1: Slow
       ffmpeg_command = [
         str(self.ffmpeg_path.get()),
+        # Input Options (must be before -i)
+        "-fflags", "+genpts",
         # General options
         "-i", src_file_path,
         # Filter options
@@ -822,6 +828,13 @@ class VideoProcessor:
         out_idx = ffmpeg_command.index(dst_file_path)
         ffmpeg_command[out_idx:out_idx] = ["-filter:a", f"atempo={tempo_val}"]
 
+      # Insert metadata related output flags before -o flag
+      out_idx = ffmpeg_command.index(dst_file_path)
+      ffmpeg_command[out_idx:out_idx] = [
+        "-avoid_negative_ts", "make_zero",
+        "-reset_timestamps", "1",
+        "-shortest",
+      ]
 
     logging.info(f"Process File: FFMPEG command: {' '.join(ffmpeg_command)}")
     return ffmpeg_command
