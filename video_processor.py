@@ -13,6 +13,9 @@ import queue
 import time
 import logging
 import psutil
+import tempfile
+import shutil
+import re
 
 # Default values for the application
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -49,6 +52,16 @@ MAX_TEMPO = 2.0
 GUI_TIMEOUT = 0.3 # in seconds
 UPDATE_STATUS_TIMEOUT = 1 # in seconds
 THREAD_PROGRESS_TIMEOUT = 300  # seconds (0 to disable)
+
+# Subtitle codecs that carry bitmap/image data and cannot be timestamp-rescaled
+IMAGE_SUB_CODECS = {
+  "hdmv_pgs_subtitle",
+  "dvdsub",
+  "dvd_subtitle",
+  "xsub",
+  "dvb_subtitle",
+  "dvb_teletext",
+}
 
 
 #############################################################################
@@ -142,6 +155,178 @@ class VideoProcessor:
   Main class for the Video Compression Processor application.
   Handles GUI interaction, configuration, and processing logic.
   """
+
+
+  #############################################################################
+  def probe_subtitle_streams(self, video_path, ffprobe_bin):
+    """
+    Probes the video file for subtitle streams using ffprobe.
+    Returns a list of dictionaries describing each subtitle stream's index, codec, and language.
+    """
+    cmd = [
+      str(ffprobe_bin),
+      "-v", "quiet",
+      "-print_format", "json",
+      "-show_streams",
+      "-select_streams", "s",
+      str(video_path),
+    ]
+    try:
+      result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+      data = json.loads(result.stdout)
+    except subprocess.CalledProcessError as e:
+      logging.error(f"ffprobe failed for {video_path}: {e.stderr.strip()}")
+      return []
+    except json.JSONDecodeError:
+      logging.error(f"ffprobe returned invalid JSON for {video_path}")
+      return []
+
+    streams = []
+    for sub_idx, stream in enumerate(data.get("streams", [])):
+      codec = stream.get("codec_name", "unknown").lower()
+      lang  = stream.get("tags", {}).get("language", "und")
+      streams.append({
+        "stream_index":   stream.get("index", -1),
+        "subtitle_index": sub_idx,
+        "codec":          codec,
+        "language":       lang,
+      })
+    return streams
+
+
+  #############################################################################
+  def extract_subtitle(self, video_path, subtitle_index, out_path, ffmpeg_bin):
+    """
+    Extracts a specific subtitle stream from the video into a temporary file using ffmpeg.
+    """
+    cmd = [
+      str(ffmpeg_bin),
+      "-hide_banner",
+      "-loglevel", "error",
+      "-i", str(video_path),
+      "-map", f"0:s:{subtitle_index}",
+      "-y",
+      str(out_path),
+    ]
+    logging.debug(f"  Extract: {' '.join(cmd)}")
+    try:
+      subprocess.run(cmd, check=True, capture_output=True)
+      return True
+    except subprocess.CalledProcessError as e:
+      logging.warning(f"  Extraction failed (stream s:{subtitle_index}): {e.stderr.decode().strip()}")
+      return False
+
+
+  #############################################################################
+  def _parse_ass_time(self, t_str):
+    """Parses an ASS timestamp string (H:MM:SS.cc) into total centiseconds."""
+    h, m, rest = t_str.split(":")
+    s, cs = rest.split(".")
+    return (int(h) * 3600 + int(m) * 60 + int(s)) * 100 + int(cs)
+
+
+  #############################################################################
+  def _format_ass_time(self, total_cs):
+    """Formats total centiseconds into an ASS timestamp string (H:MM:SS.cc)."""
+    total_cs = max(0, int(round(total_cs)))
+    h  = total_cs // 360000;  total_cs %= 360000
+    m  = total_cs // 6000;    total_cs %= 6000
+    s  = total_cs // 100;     cs = total_cs % 100
+    return f"{h}:{m:02}:{s:02}.{cs:02}"
+
+
+  #############################################################################
+  def rescale_ass_file(self, src, dst, scale):
+    """Rescales timestamps in an ASS/SSA subtitle file by the given scale factor."""
+    with open(src, "r", encoding="utf-8-sig", errors="replace") as f:
+      lines = f.readlines()
+    out = []
+    _ASS_DIALOGUE_RE = re.compile(
+      r"^(Dialogue:\s*[^,]*,)"
+      r"(\d:\d{2}:\d{2}\.\d{2})"
+      r"(,)"
+      r"(\d:\d{2}:\d{2}\.\d{2})"
+      r"(,.*)$",
+      re.DOTALL,
+    )
+    for line in lines:
+      m = _ASS_DIALOGUE_RE.match(line)
+      if m:
+        start_cs = self._parse_ass_time(m.group(2))
+        end_cs   = self._parse_ass_time(m.group(4))
+        new_start = self._format_ass_time(start_cs * scale)
+        new_end   = self._format_ass_time(end_cs   * scale)
+        line = m.group(1) + new_start + m.group(3) + new_end + m.group(5)
+        if not line.endswith("\n"):
+          line += "\n"
+      out.append(line)
+    with open(dst, "w", encoding="utf-8") as f:
+      f.writelines(out)
+
+
+  #############################################################################
+  def _parse_srt_time(self, t_str):
+    """Parses an SRT timestamp string (HH:MM:SS,mmm) into total milliseconds."""
+    h, m, rest = t_str.split(":")
+    s, ms = rest.split(",")
+    return (int(h) * 3600 + int(m) * 60 + int(s)) * 1000 + int(ms)
+
+
+  #############################################################################
+  def _format_srt_time(self, total_ms):
+    """Formats total milliseconds into an SRT timestamp string (HH:MM:SS,mmm)."""
+    total_ms = max(0, int(round(total_ms)))
+    h  = total_ms // 3600000;  total_ms %= 3600000
+    m  = total_ms // 60000;    total_ms %= 60000
+    s  = total_ms // 1000;     ms = total_ms % 1000
+    return f"{h:02}:{m:02}:{s:02},{ms:03}"
+
+
+
+  #############################################################################
+  def rescale_srt_file(self, src, dst, scale):
+    """Rescales timestamps in an SRT subtitle file by the given scale factor."""
+    with open(src, "r", encoding="utf-8-sig", errors="replace") as f:
+      lines = f.readlines()
+    out = []
+    _SRT_ARROW_RE = re.compile(
+      r"^(\d{2}:\d{2}:\d{2},\d{3})"
+      r"\s*-->\s*"
+      r"(\d{2}:\d{2}:\d{2},\d{3})"
+)
+    for line in lines:
+      m = _SRT_ARROW_RE.match(line)
+      if m:
+        start_ms = self._parse_srt_time(m.group(1))
+        end_ms   = self._parse_srt_time(m.group(2))
+        new_start = self._format_srt_time(start_ms * scale)
+        new_end   = self._format_srt_time(end_ms   * scale)
+        tail = line[m.end():]
+        line = f"{new_start} --> {new_end}{tail}"
+        if not line.endswith("\n"):
+          line += "\n"
+      out.append(line)
+    with open(dst, "w", encoding="utf-8") as f:
+      f.writelines(out)
+
+  #############################################################################
+  def rescale_subtitle_file(self, src, dst, scale):
+    """
+    Dispatches the subtitle timestamp rescaling to the appropriate format handler
+    based on the file extension (e.g. .srt, .ass).
+    """
+    ext = os.path.splitext(src)[1].lower()
+    if ext in (".ass", ".ssa"):
+      self.rescale_ass_file(src, dst, scale)
+      return True
+    elif ext == ".srt":
+      self.rescale_srt_file(src, dst, scale)
+      return True
+    else:
+      logging.warning(f"  Unsupported subtitle format '{ext}' for rescaling, skipping.")
+      return False
+
+  #############################################################################
   def __init__(self, master):
     self.master = master
     master.title("Video Compression Processor")
@@ -618,8 +803,8 @@ class VideoProcessor:
 
 
   #############################################################################
-  def generate_ffmpeg_command(self, src_file_path, dst_file_path, relative_path=None):
-    """Generates FFMPEG command for compression with optional tempo."""
+  def generate_ffmpeg_command(self, src_file_path, dst_file_path, relative_path=None, rescaled_subs=None):
+    """Generates FFMPEG command for compression with optional tempo and rescaled subtitles."""
     # Convert paths to string and handle potential encoding issues
     src_file_path = str(src_file_path)
     base, ext = os.path.splitext(str(dst_file_path))
@@ -782,6 +967,31 @@ class VideoProcessor:
         "-hide_banner",
         "-loglevel", "error",
       ]
+
+    if rescaled_subs:
+      try:
+        # Insert extra subtitle inputs right after the main input
+        idx = ffmpeg_command.index(src_file_path) + 1
+        for sub in reversed(rescaled_subs):
+          ffmpeg_command.insert(idx, str(sub))
+          ffmpeg_command.insert(idx, "-i")
+
+        # Find and replace the default subtitle mapping
+        map_idx = ffmpeg_command.index("0:s?")
+        ffmpeg_command.pop(map_idx)      # remove "0:s?"
+        ffmpeg_command.pop(map_idx - 1)  # remove "-map"
+
+        insert_map_idx = map_idx - 1
+        for i in reversed(range(len(rescaled_subs))):
+          ffmpeg_command.insert(insert_map_idx, f"{i+1}:0")
+          ffmpeg_command.insert(insert_map_idx, "-map")
+
+        # Determine codec based on container format
+        c_s_idx = ffmpeg_command.index("-c:s")
+        sub_codec = "mov_text" if ext_lower == ".mp4" else "copy"
+        ffmpeg_command[c_s_idx + 1] = sub_codec
+      except ValueError as e:
+        logging.warning(f"Could not insert rescaled subtitles into ffmpeg command: {e}")
 
     if self.tempo.get() != 1.0:
       # If tempo is not 1, we need to adjust both video and audio streams
@@ -1018,6 +1228,7 @@ class VideoProcessor:
 
     process = None  # Define process outside try block
     dst_file_path = None
+    tmp_dir = None
     try:
       # if dst_file_path is None:  # Skip file
       if self.file_info[relative_path]["skipped"]:
@@ -1041,8 +1252,35 @@ class VideoProcessor:
       progress_bar.prepare_new_file(os.path.basename(dst_file_path))
       progress_bar.relative_path = relative_path
 
+      rescaled_subs = []
+      tempo_val = self.tempo.get()
+      if tempo_val != 1.0:
+        ffprobe_bin = os.path.join(os.path.dirname(self.ffmpeg_path.get()), "ffprobe.exe")
+        streams = self.probe_subtitle_streams(src_file_path, ffprobe_bin)
+        text_streams = [s for s in streams if s["codec"] not in IMAGE_SUB_CODECS]
+
+        if text_streams:
+          tmp_dir = tempfile.mkdtemp(prefix="subtitle_tempo_")
+          scale = 1.0 / tempo_val
+          for s in text_streams:
+            sub_idx = s["subtitle_index"]
+            codec = s["codec"]
+            ext = ".ass" if codec in ("ass", "ssa") else ".srt"
+            raw_path = os.path.join(tmp_dir, f"sub_{sub_idx}_raw{ext}")
+            scaled_path = os.path.join(tmp_dir, f"sub_{sub_idx}_scaled{ext}")
+
+            ok = self.extract_subtitle(src_file_path, sub_idx, raw_path, self.ffmpeg_path.get())
+            if not ok and ext == ".ass":
+              raw_path = os.path.join(tmp_dir, f"sub_{sub_idx}_raw.srt")
+              scaled_path = os.path.join(tmp_dir, f"sub_{sub_idx}_scaled.srt")
+              ok = self.extract_subtitle(src_file_path, sub_idx, raw_path, self.ffmpeg_path.get())
+
+            if ok:
+              if self.rescale_subtitle_file(raw_path, scaled_path, scale):
+                rescaled_subs.append(scaled_path)
+
       # Generate ffmpeg command for video compression
-      ffmpeg_command = self.generate_ffmpeg_command(src_file_path, dst_file_path, relative_path)
+      ffmpeg_command = self.generate_ffmpeg_command(src_file_path, dst_file_path, relative_path, rescaled_subs=rescaled_subs)
       # Start FFMPEG process in binary mode for each file (n_threads)
       process = subprocess.Popen(
         ffmpeg_command,
@@ -1116,6 +1354,8 @@ class VideoProcessor:
 
       raise
     finally:
+      if tmp_dir and os.path.exists(tmp_dir):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
       # Ensure process is removed from active processes even if error occurs
       with self.processes_lock:
         if process and process.pid in self.active_processes:
