@@ -1047,49 +1047,10 @@ class VideoProcessor:
       ]
 
     if rescaled_subs:
-      try:
-        # Insert extra subtitle inputs right after the main input
-        idx = ffmpeg_command.index(src_file_path) + 1
-        for sub in reversed(rescaled_subs):
-          ffmpeg_command.insert(idx, str(sub))
-          ffmpeg_command.insert(idx, "-i")
+      self._insert_rescaled_subtitles(ffmpeg_command, src_file_path, dst_file_path,
+                                      rescaled_subs, rescaled_subs_infos, ext_lower)
 
-        # Find and replace the default subtitle mapping
-        map_idx = ffmpeg_command.index("0:s?")
-        ffmpeg_command.pop(map_idx)      # remove "0:s?"
-        ffmpeg_command.pop(map_idx - 1)  # remove "-map"
-
-        insert_map_idx = map_idx - 1
-        for i in reversed(range(len(rescaled_subs))):
-          ffmpeg_command.insert(insert_map_idx, f"{i+1}:0")
-          ffmpeg_command.insert(insert_map_idx, "-map")
-
-        # Determine codec based on container format
-        c_s_idx = ffmpeg_command.index("-c:s")
-        sub_codec = "mov_text" if ext_lower == ".mp4" else "copy"
-        ffmpeg_command[c_s_idx + 1] = sub_codec
-
-        # Restore per-stream metadata and disposition flags from the source.
-        # Insert before the output filename so ffmpeg sees them as output options.
-        out_idx = ffmpeg_command.index(dst_file_path)
-        meta_args = []
-        for i, info in enumerate(rescaled_subs_infos or []):
-          lang  = info.get("language", "")
-          title = info.get("title", "")
-          if lang and lang != "und":
-            meta_args += [f"-metadata:s:s:{i}", f"language={lang}"]
-          if title:
-            meta_args += [f"-metadata:s:s:{i}", f"title={title}"]
-          disp = ""
-          disp += "+default" if info.get("default") else "-default"
-          disp += "+forced"  if info.get("forced")  else "-forced"
-          meta_args += [f"-disposition:s:{i}", disp]
-        if meta_args:
-          ffmpeg_command[out_idx:out_idx] = meta_args
-      except ValueError as e:
-        logging.warning(f"Could not insert rescaled subtitles into ffmpeg command: {e}")
-
-    # FPS limiting (Preset3 only) — append fps filter into the existing -vf chain
+    # FPS limiting (Preset3 only) - append fps filter into the existing -vf chain
     if preset_choice == "Preset3: Custom" and self.fps_enabled.get():
       try:
         fps_val_int = int(self.fps_val.get())
@@ -1195,6 +1156,51 @@ class VideoProcessor:
 
     logging.info(f"Process File: FFMPEG command: {' '.join(ffmpeg_command)}")
     return ffmpeg_command
+
+  #############################################################################
+  def _insert_rescaled_subtitles(self, ffmpeg_command, src_file_path, dst_file_path,
+                                rescaled_subs, rescaled_subs_infos, ext_lower):
+    """Insert rescaled subtitle inputs and metadata into any preset's ffmpeg command."""
+    try:
+      # Insert extra subtitle inputs right after the main input
+      idx = ffmpeg_command.index(src_file_path) + 1
+      for sub in reversed(rescaled_subs):
+        ffmpeg_command.insert(idx, str(sub))
+        ffmpeg_command.insert(idx, "-i")
+
+      # Find and replace the default subtitle mapping
+      map_idx = ffmpeg_command.index("0:s?")
+      ffmpeg_command.pop(map_idx)      # remove "0:s?"
+      ffmpeg_command.pop(map_idx - 1)  # remove "-map"
+
+      insert_map_idx = map_idx - 1
+      for i in reversed(range(len(rescaled_subs))):
+        ffmpeg_command.insert(insert_map_idx, f"{i+1}:0")
+        ffmpeg_command.insert(insert_map_idx, "-map")
+
+      # Determine codec based on container format
+      c_s_idx = ffmpeg_command.index("-c:s")
+      sub_codec = "mov_text" if ext_lower == ".mp4" else "copy"
+      ffmpeg_command[c_s_idx + 1] = sub_codec
+
+      # Restore per-stream metadata and disposition flags from the source.
+      out_idx = ffmpeg_command.index(dst_file_path)
+      meta_args = []
+      for i, info in enumerate(rescaled_subs_infos or []):
+        lang  = info.get("language", "")
+        title = info.get("title", "")
+        if lang and lang != "und":
+          meta_args += [f"-metadata:s:s:{i}", f"language={lang}"]
+        if title:
+          meta_args += [f"-metadata:s:s:{i}", f"title={title}"]
+        disp = ""
+        disp += "+default" if info.get("default") else "-default"
+        disp += "+forced"  if info.get("forced")  else "-forced"
+        meta_args += [f"-disposition:s:{i}", disp]
+      if meta_args:
+        ffmpeg_command[out_idx:out_idx] = meta_args
+    except ValueError as e:
+      logging.warning(f"Could not insert rescaled subtitles into ffmpeg command: {e}")
 
 
   #############################################################################
