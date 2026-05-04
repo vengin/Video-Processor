@@ -10,6 +10,8 @@ A Python GUI application for video files batch processing, with compression and 
 - Batch processing with multi-threading support
 - Change video files tempo (with preserving the pitch)
 - Supports multiple video formats (MP4, MKV, AVI, WEBM, FLV, WMV)
+- Automatic FPS adjustment for Tempo > 1 to keep output smooth (e.g. 24 fps at Tempo 1.5 becomes 36 fps)
+- Manual FPS override via FPS checkbox + FPS entry
 - Dynamic progress tracking for individual files and overall progress, based on processed time feedback from FFMPEG
 - Configurable file overwrite behavior (Skip/Overwrite/Rename)
 - Settings persistence between sessions (saves its configuration in a config file)
@@ -48,13 +50,14 @@ The configuration includes:
    - Both **absolute** and **relative paths** are supported for source and destination directories.
    - Relative paths are resolved starting from the directory where the script itself is located.
 3. Adjust tempo value (0.1-2.0, where 1.0 is normal speed)
-4. Choose number of processing threads (1-DFLT_N_THREADS_MAX)
-5. Select file overwrite behavior:
+4. Enable "Adjust FPS" when Tempo > 1 to keep the output smooth by increasing FPS proportionally (for example, 24 fps @ Tempo 1.5 -> 36 fps)
+5. Choose number of processing threads (1-DFLT_N_THREADS_MAX)
+6. Select file overwrite behavior:
    - Skip existing files
    - Overwrite existing files
    - Rename existing files
-6. Select Encoding Preset (Slow, Fast, or Custom)
-7. Click "Run" to start processing
+7. Select Encoding Preset (Slow, Fast, or Custom)
+8. Click "Run" to start processing
 
 ## Interaction
 
@@ -78,6 +81,8 @@ The configuration includes:
   - 1.0: Normal speed
   - \> 1.0: Faster playback
 - **Threads**: 1-DFLT_N_THREADS_MAX concurrent processing threads
+- **Adjust FPS**: when enabled and Tempo > 1, the output framerate is increased proportionally to avoid jerkiness (e.g. 24 → 36 fps at 1.5× speed)
+- **FPS**: enable the FPS checkbox to set a specific output framerate via the FPS entry
 - **Overwrite Options**:
   - Skip: Preserve existing files
   - Overwrite: Replace existing files
