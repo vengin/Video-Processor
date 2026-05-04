@@ -183,13 +183,17 @@ class VideoProcessor:
 
     streams = []
     for sub_idx, stream in enumerate(data.get("streams", [])):
-      codec = stream.get("codec_name", "unknown").lower()
-      lang  = stream.get("tags", {}).get("language", "und")
+      codec       = stream.get("codec_name", "unknown").lower()
+      tags        = stream.get("tags", {})
+      disposition = stream.get("disposition", {})
       streams.append({
         "stream_index":   stream.get("index", -1),
         "subtitle_index": sub_idx,
         "codec":          codec,
-        "language":       lang,
+        "language":       tags.get("language", "und"),
+        "title":          tags.get("title", ""),
+        "default":        disposition.get("default", 0),
+        "forced":         disposition.get("forced", 0),
       })
     return streams
 
@@ -803,7 +807,7 @@ class VideoProcessor:
 
 
   #############################################################################
-  def generate_ffmpeg_command(self, src_file_path, dst_file_path, relative_path=None, rescaled_subs=None):
+  def generate_ffmpeg_command(self, src_file_path, dst_file_path, relative_path=None, rescaled_subs=None, rescaled_subs_infos=None):
     """Generates FFMPEG command for compression with optional tempo and rescaled subtitles."""
     # Convert paths to string and handle potential encoding issues
     src_file_path = str(src_file_path)
@@ -990,6 +994,24 @@ class VideoProcessor:
         c_s_idx = ffmpeg_command.index("-c:s")
         sub_codec = "mov_text" if ext_lower == ".mp4" else "copy"
         ffmpeg_command[c_s_idx + 1] = sub_codec
+
+        # Restore per-stream metadata and disposition flags from the source.
+        # Insert before the output filename so ffmpeg sees them as output options.
+        out_idx = ffmpeg_command.index(dst_file_path)
+        meta_args = []
+        for i, info in enumerate(rescaled_subs_infos or []):
+          lang  = info.get("language", "")
+          title = info.get("title", "")
+          if lang and lang != "und":
+            meta_args += [f"-metadata:s:s:{i}", f"language={lang}"]
+          if title:
+            meta_args += [f"-metadata:s:s:{i}", f"title={title}"]
+          disp = ""
+          disp += "+default" if info.get("default") else "-default"
+          disp += "+forced"  if info.get("forced")  else "-forced"
+          meta_args += [f"-disposition:s:{i}", disp]
+        if meta_args:
+          ffmpeg_command[out_idx:out_idx] = meta_args
       except ValueError as e:
         logging.warning(f"Could not insert rescaled subtitles into ffmpeg command: {e}")
 
@@ -1261,6 +1283,7 @@ class VideoProcessor:
         if text_streams:
           tmp_dir = tempfile.mkdtemp(prefix="subtitle_tempo_")
           scale = 1.0 / tempo_val
+          rescaled_infos = []  # parallel to rescaled_subs: stream metadata for each rescaled file
           for s in text_streams:
             sub_idx = s["subtitle_index"]
             codec = s["codec"]
@@ -1277,9 +1300,12 @@ class VideoProcessor:
             if ok:
               if self.rescale_subtitle_file(raw_path, scaled_path, scale):
                 rescaled_subs.append(scaled_path)
+                rescaled_infos.append(s)
 
       # Generate ffmpeg command for video compression
-      ffmpeg_command = self.generate_ffmpeg_command(src_file_path, dst_file_path, relative_path, rescaled_subs=rescaled_subs)
+      ffmpeg_command = self.generate_ffmpeg_command(src_file_path, dst_file_path, relative_path,
+                                                     rescaled_subs=rescaled_subs,
+                                                     rescaled_subs_infos=rescaled_infos if rescaled_subs else None)
       # Start FFMPEG process in binary mode for each file (n_threads)
       process = subprocess.Popen(
         ffmpeg_command,
