@@ -47,6 +47,7 @@ DFLT_FPS_ENABLED = False
 DFLT_FPS_VAL = 25
 MIN_FPS = 1
 MAX_FPS = 60
+DFLT_ADJUST_FPS_ENABLED = False
 
 # MIN/MAX values for custom parameters
 MIN_CRF = 10
@@ -356,6 +357,7 @@ class VideoProcessor:
     self.fixed_height_val = tk.StringVar(value=str(DFLT_FIXED_HEIGHT_VAL))
     self.fps_enabled = tk.BooleanVar(value=DFLT_FPS_ENABLED)
     self.fps_val = tk.StringVar(value=str(DFLT_FPS_VAL))
+    self.adjust_fps_enabled = tk.BooleanVar(value=DFLT_ADJUST_FPS_ENABLED)
 
     # Initialize GUI variables as empty
     self.ffmpeg_path = tk.StringVar()
@@ -527,6 +529,9 @@ class VideoProcessor:
         except ValueError:
           fps_val = DFLT_FPS_VAL
         self.fps_val.set(str(fps_val))
+
+        adj_fps_val = self.config['DEFAULT'].getboolean('adjust_fps_enabled', DFLT_ADJUST_FPS_ENABLED)
+        self.adjust_fps_enabled.set(adj_fps_val)
       except Exception as e:
         messagebox.showerror("Config Error", f"Could not load config file: {e}")
 
@@ -556,6 +561,7 @@ class VideoProcessor:
     self.config['DEFAULT']['fixed_height_val'] = str(self.fixed_height_val.get())
     self.config['DEFAULT']['fps_enabled'] = str(self.fps_enabled.get())
     self.config['DEFAULT']['fps_val'] = self.fps_val.get()
+    self.config['DEFAULT']['adjust_fps_enabled'] = str(self.adjust_fps_enabled.get())
     try:
       with open(DFLT_CONFIG_FILE, 'w') as configfile:
         self.config.write(configfile)
@@ -568,9 +574,17 @@ class VideoProcessor:
     """Creates and arranges GUI elements."""
     # Tempo
     ttk.Label(self.master, text="Tempo:").grid(row=0, column=0, sticky=tk.W, padx=5)
-    tempo_entry = ttk.Entry(self.master, textvariable=self.tempo, width=5)
-    tempo_entry.grid(row=0, column=1, sticky=tk.W)
+    tempo_frame = ttk.Frame(self.master)
+    tempo_frame.grid(row=0, column=1, sticky=tk.W)
+
+    tempo_entry = ttk.Entry(tempo_frame, textvariable=self.tempo, width=5)
+    tempo_entry.pack(side=tk.LEFT)
     tempo_entry.bind('<FocusOut>', self.on_tempo_focusout)
+
+    self.adjust_fps_checkbox = ttk.Checkbutton(
+      tempo_frame, text="Adjust FPS",
+      variable=self.adjust_fps_enabled)
+    self.adjust_fps_checkbox.pack(side=tk.LEFT, padx=(10, 0))
 
     # Source Directory Path
     ttk.Button(self.master, text="SrcDir", command=self.browse_src_dir).grid(row=1, column=0)
@@ -795,7 +809,7 @@ class VideoProcessor:
 
       ffprobe_cmd = [
         ffprobe_path, '-v', 'error',
-        '-show_entries', 'format=duration:stream=width,height',
+        '-show_entries', 'format=duration:stream=width,height,r_frame_rate,codec_type',
         '-of', 'json',
         src_file_path
       ]
@@ -804,20 +818,29 @@ class VideoProcessor:
       total_seconds = int(float(info['format']['duration']))  # seconds
 
       height = None
+      src_fps = None
       if 'streams' in info:
         for stream in info['streams']:
-          if 'height' in stream:
-            height = stream['height']
-            break
+          if stream.get('codec_type') == 'video':
+            if height is None and 'height' in stream:
+              height = stream['height']
+            if src_fps is None and stream.get('r_frame_rate'):
+              try:
+                num, den = stream['r_frame_rate'].split('/')
+                src_fps = round(int(num) / int(den), 3) if int(den) else None
+              except (ValueError, ZeroDivisionError):
+                src_fps = None
+            if height is not None and src_fps is not None:
+              break
 
     except subprocess.CalledProcessError as e:
       logging.error(f"FFPROBE error for {src_file_path}: {e.stderr}")
-      return None, None, False
+      return None, None, None, False
     except Exception as e:
       logging.error(f"Error getting Tag info from {src_file_path}: {e}")
-      return None, None, False
+      return None, None, None, False
 
-    return total_seconds, height, True
+    return total_seconds, height, src_fps, True
 
 
   #############################################################################
@@ -1066,7 +1089,7 @@ class VideoProcessor:
       except ValueError as e:
         logging.warning(f"Could not insert rescaled subtitles into ffmpeg command: {e}")
 
-    # FPS limiting (Preset3 only) - append fps filter into the existing -vf chain
+    # FPS limiting (Preset3 only) — append fps filter into the existing -vf chain
     if preset_choice == "Preset3: Custom" and self.fps_enabled.get():
       try:
         fps_val_int = int(self.fps_val.get())
@@ -1113,6 +1136,34 @@ class VideoProcessor:
         ffmpeg_command[out_idx:out_idx] = [
           "-filter:v", f"setpts={PTS:.8f}*PTS",
         ]
+
+      # Adjust FPS (Preset3 only, "Adjust FPS" checkbox enabled):
+      # Upsampling to fps=target*tempo BEFORE setpts gives setpts enough
+      # frames to compress smoothly; the output naturally lands at target fps.
+      # Priority: custom FPS value > source FPS from file_info.
+      if preset_choice == "Preset3: Custom" and self.adjust_fps_enabled.get():
+        tempo_val_local = self.tempo.get()
+        if self.fps_enabled.get():
+          try:
+            target_fps = int(self.fps_val.get())
+            if target_fps < MIN_FPS or target_fps > MAX_FPS:
+              target_fps = DFLT_FPS_VAL
+          except ValueError:
+            target_fps = DFLT_FPS_VAL
+        else:
+          file_data = self.file_info.get(relative_path) if relative_path else None
+          target_fps = (file_data.get("src_fps") if file_data else None) or None
+        if target_fps:
+          input_fps = target_fps * tempo_val_local
+          fps_filter = f"fps={input_fps:.6f}"
+          # Prepend into the existing -filter:v chain (setpts was just added)
+          for flag in ("-filter:v", "-vf"):
+            try:
+              vf_idx = ffmpeg_command.index(flag)
+              ffmpeg_command[vf_idx + 1] = fps_filter + "," + ffmpeg_command[vf_idx + 1]
+              break
+            except ValueError:
+              pass
 
       # Merge atempo into the existing -af / -filter:a to avoid the
       # "multiple -filter options, only last used" ffmpeg warning.
@@ -1519,10 +1570,10 @@ class VideoProcessor:
             self.total_src_sz -= file_stat.st_size  # Exclude skipped file size from total
           else:
             # Get media file metadata and calculate size
-            duration, height, success = self.get_metadata_info(self.ffmpeg_path.get(), full_path)
+            duration, height, src_fps, success = self.get_metadata_info(self.ffmpeg_path.get(), full_path)
             if success:
               duration_tempo = duration/self.tempo.get()
-              self.file_info[relative_path] = {"duration": duration_tempo, "height": height, "skipped": False}
+              self.file_info[relative_path] = {"duration": duration_tempo, "height": height, "src_fps": src_fps, "skipped": False}
               # logging.debug(f"{relative_path}: dst_est_sz_kbt={dst_est_sz_kbt}")
               dst_seconds = int(duration_tempo)
               self.total_dst_seconds += dst_seconds
