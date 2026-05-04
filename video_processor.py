@@ -1043,7 +1043,6 @@ class VideoProcessor:
       ffmpeg_command[out_idx:out_idx] = [
         "-avoid_negative_ts", "make_zero",
         "-reset_timestamps", "1",
-        "-shortest",
       ]
 
     logging.info(f"Process File: FFMPEG command: {' '.join(ffmpeg_command)}")
