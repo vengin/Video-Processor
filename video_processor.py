@@ -42,6 +42,12 @@ DFLT_PRESERVE_TIMESTAMPS = True
 DFLT_FIXED_HEIGHT_ENABLED = False
 DFLT_FIXED_HEIGHT_VAL = 360
 
+# Fixed Output FPS
+DFLT_FPS_ENABLED = False
+DFLT_FPS_VAL = 25
+MIN_FPS = 1
+MAX_FPS = 60
+
 # MIN/MAX values for custom parameters
 MIN_CRF = 10
 MAX_CRF = 51
@@ -348,6 +354,8 @@ class VideoProcessor:
     self.preserve_timestamps = tk.BooleanVar(value=DFLT_PRESERVE_TIMESTAMPS)
     self.fixed_height_enabled = tk.BooleanVar(value=DFLT_FIXED_HEIGHT_ENABLED)
     self.fixed_height_val = tk.StringVar(value=str(DFLT_FIXED_HEIGHT_VAL))
+    self.fps_enabled = tk.BooleanVar(value=DFLT_FPS_ENABLED)
+    self.fps_val = tk.StringVar(value=str(DFLT_FPS_VAL))
 
     # Initialize GUI variables as empty
     self.ffmpeg_path = tk.StringVar()
@@ -508,6 +516,17 @@ class VideoProcessor:
         except ValueError:
           fh_val = DFLT_FIXED_HEIGHT_VAL
         self.fixed_height_val.set(str(fh_val))
+
+        fps_en_val = self.config['DEFAULT'].getboolean('fps_enabled', DFLT_FPS_ENABLED)
+        self.fps_enabled.set(fps_en_val)
+
+        try:
+          fps_val = int(self.config['DEFAULT'].get('fps_val', str(DFLT_FPS_VAL)))
+          if fps_val < MIN_FPS or fps_val > MAX_FPS:
+            fps_val = DFLT_FPS_VAL
+        except ValueError:
+          fps_val = DFLT_FPS_VAL
+        self.fps_val.set(str(fps_val))
       except Exception as e:
         messagebox.showerror("Config Error", f"Could not load config file: {e}")
 
@@ -535,6 +554,8 @@ class VideoProcessor:
     self.config['DEFAULT']['preserve_timestamps'] = str(self.preserve_timestamps.get())
     self.config['DEFAULT']['fixed_height_enabled'] = str(self.fixed_height_enabled.get())
     self.config['DEFAULT']['fixed_height_val'] = str(self.fixed_height_val.get())
+    self.config['DEFAULT']['fps_enabled'] = str(self.fps_enabled.get())
+    self.config['DEFAULT']['fps_val'] = self.fps_val.get()
     try:
       with open(DFLT_CONFIG_FILE, 'w') as configfile:
         self.config.write(configfile)
@@ -638,6 +659,14 @@ class VideoProcessor:
     self.audio_bitrate_entry.pack(side=tk.LEFT)
     self.audio_bitrate_entry.bind('<FocusOut>', self.on_audio_bitrate_focusout)
 
+    self.fps_checkbox = ttk.Checkbutton(self.custom_opts_frame, text="FPS:", variable=self.fps_enabled, command=self.on_fps_toggle)
+    self.fps_checkbox.pack(side=tk.LEFT, padx=(10, 2))
+
+    self.fps_entry = ttk.Entry(self.custom_opts_frame, textvariable=self.fps_val, width=3)
+    self.fps_entry.pack(side=tk.LEFT)
+    self.fps_entry.bind('<FocusOut>', self.on_fps_focusout)
+    self.on_fps_toggle()  # initialize state
+
     self.on_preset_change()  # initialize state
 
     # Run button
@@ -716,6 +745,28 @@ class VideoProcessor:
     except ValueError:
       messagebox.showerror("Invalid Fixed Height", "Please enter a valid integer for Fixed Height.")
       self.fixed_height_val.set(str(DFLT_FIXED_HEIGHT_VAL))
+
+
+  #############################################################################
+  def on_fps_toggle(self, event=None):
+    """Enables or disables the FPS entry based on the FPS checkbox."""
+    if self.fps_enabled.get():
+      self.fps_entry.config(state="normal")
+    else:
+      self.fps_entry.config(state="disabled")
+
+
+  #############################################################################
+  def on_fps_focusout(self, event):
+    """Handles FPS entry focus out event, validating the input."""
+    try:
+      fps = int(self.fps_val.get())
+      if fps < MIN_FPS or fps > MAX_FPS:
+        messagebox.showerror("Invalid FPS", f"FPS must be between {MIN_FPS} and {MAX_FPS}.")
+        self.fps_val.set(str(DFLT_FPS_VAL))
+    except ValueError:
+      messagebox.showerror("Invalid FPS", "Please enter a valid integer for FPS.")
+      self.fps_val.set(str(DFLT_FPS_VAL))
 
 
   #############################################################################
@@ -1014,6 +1065,30 @@ class VideoProcessor:
           ffmpeg_command[out_idx:out_idx] = meta_args
       except ValueError as e:
         logging.warning(f"Could not insert rescaled subtitles into ffmpeg command: {e}")
+
+    # FPS limiting (Preset3 only) - append fps filter into the existing -vf chain
+    if preset_choice == "Preset3: Custom" and self.fps_enabled.get():
+      try:
+        fps_val_int = int(self.fps_val.get())
+        if fps_val_int < MIN_FPS or fps_val_int > MAX_FPS:
+          fps_val_int = DFLT_FPS_VAL
+      except ValueError:
+        fps_val_int = DFLT_FPS_VAL
+      fps_filter = f"fps={fps_val_int}"
+      # Find existing video filter flag (-vf or -filter:v) and append fps to it.
+      # If none exists yet, insert a new -filter:v before the output file.
+      vf_flag = None
+      for flag in ("-vf", "-filter:v"):
+        try:
+          vf_flag = flag
+          vf_idx  = ffmpeg_command.index(flag)
+          ffmpeg_command[vf_idx + 1] += f",{fps_filter}"
+          break
+        except ValueError:
+          vf_flag = None
+      if vf_flag is None:
+        out_idx = ffmpeg_command.index(dst_file_path)
+        ffmpeg_command[out_idx:out_idx] = ["-filter:v", fps_filter]
 
     if self.tempo.get() != 1.0:
       # If tempo is not 1, we need to adjust both video and audio streams
