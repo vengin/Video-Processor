@@ -1318,7 +1318,8 @@ class VideoProcessor:
       else:
         logging.debug(f"ttl_prcssd_seconds={int(total_processed_seconds)}, ttl_seconds={int(self.total_dst_seconds)}, prgrss={total_progress_percentage}")
 
-      total_progress_message = f"{total_progress_percentage}%  {self.processed_files+self.skipped_files + self.cancelled_files}/{self.total_files}"
+      files_done = self.files_done()
+      total_progress_message = f"{total_progress_percentage}%  {files_done}/{self.total_files}"
 
       # Wrap GUI updates in try-except
       try:
@@ -1329,14 +1330,21 @@ class VideoProcessor:
         return
 
       # When all files processed, set progress to 100% (might be a bit smaller/larger otherwise)
-      if self.processed_files + self.skipped_files + self.cancelled_files == self.total_files:
-        total_progress_message = f"100%  {self.processed_files+self.skipped_files+self.cancelled_files}/{self.total_files}"
+      if files_done == self.total_files:
+        total_progress_message = f"100%  {files_done}/{self.total_files}"
         self.total_progress.set_progress(100)
         self.total_progress.set_display_text(total_progress_message)
         try:
           self.master.after(100, self.finish_processing)
         except tk.TclError:
           logging.debug("GUI already closed, skipping final progress update")
+
+
+  #############################################################################
+  def files_done(self):
+    """Number of files finished in this run, whatever their outcome."""
+    with self.processed_files_lock:
+      return self.processed_files + self.skipped_files + self.error_files + self.cancelled_files
 
 
   #############################################################################
@@ -1730,6 +1738,8 @@ class VideoProcessor:
     self.active_threads = 0
     self.processed_files = 0
     self.skipped_files = 0
+    self.error_files = 0  # Every counter starts from zero on every run
+    self.cancelled_files = 0
     self.processed_files_set.clear()
     self.processed_seconds_arr.clear()
 
@@ -1881,7 +1891,7 @@ class VideoProcessor:
 
     # 100%
     if hasattr(self, 'total_progress'):
-      total_progress_message = f"100%  {self.processed_files+self.skipped_files+self.cancelled_files}/{self.total_files}"
+      total_progress_message = f"100%  {self.files_done()}/{self.total_files}"
       self.total_progress.set_progress(100)
       self.total_progress.set_display_text(total_progress_message)
 
