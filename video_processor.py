@@ -28,8 +28,12 @@ DFLT_N_THREADS_MAX = 16
 DFLT_CONFIG_FILE = os.path.join(SCRIPT_DIR, "video_processor_config.ini")
 DFLT_LOG_FILE = os.path.join(SCRIPT_DIR, "video_processor.log")
 VID_EXT = ('.mp4', '.mkv', '.avi', '.webm', '.flv', '.wmv', ".ts")
+OVERWRITE_OPTIONS = ("Skip existing files", "Overwrite existing files", "Rename existing files")
 DFLT_OVERWRITE_OPTION = "Skip existing files"  # Skip by default
+PRESETS = ("Preset1: Slow", "Preset2: Fast", "Preset3: Custom")
 DFLT_PRESET = "Preset1: Slow"
+FFMPEG_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo")
+FFMPEG_TUNES = ("film", "animation", "grain", "stillimage", "psnr", "ssim", "fastdecode", "zerolatency")
 DFLT_CRF = 23
 DFLT_VF_SCALE = 0.5
 DFLT_AUDIO_BITRATE = "64k"
@@ -363,12 +367,12 @@ class VideoProcessor:
     self.fps_val = tk.StringVar(value=str(DFLT_FPS_VAL))
     self.adjust_fps_enabled = tk.BooleanVar(value=DFLT_ADJUST_FPS_ENABLED)
 
-    # Initialize GUI variables as empty
-    self.ffmpeg_path = tk.StringVar()
-    self.tempo = tk.DoubleVar()
-    self.src_dir = tk.StringVar()
-    self.dst_dir = tk.StringVar()
-    self.n_threads = tk.IntVar()
+    # Initialize GUI variables with defaults (load_config() overrides them with config values)
+    self.ffmpeg_path = tk.StringVar(value=DFLT_FFMPEG_PATH)
+    self.tempo = tk.DoubleVar(value=DFLT_TEMPO)
+    self.src_dir = tk.StringVar(value=DFLT_SRC_DIR)
+    self.dst_dir = tk.StringVar(value=DFLT_DST_DIR)
+    self.n_threads = tk.IntVar(value=DFLT_N_THREADS)
 
     # Load application configuration
     self.config = configparser.ConfigParser()
@@ -432,111 +436,43 @@ class VideoProcessor:
 
   #############################################################################
   def load_config(self):
-    """Loads config from video_processor_config.ini or uses defaults if not found."""
+    """Loads config from video_processor_config.ini. Missing or invalid keys keep their defaults."""
     if not self.config.read(DFLT_CONFIG_FILE):
       logging.warning("Config file not found. Using defaults.")
-      self.config['DEFAULT'] = {
-        'ffmpeg_path': DFLT_FFMPEG_PATH,
-        'tempo': str(DFLT_TEMPO),
-        'src_dir': DFLT_SRC_DIR,
-        'dst_dir': DFLT_DST_DIR,
-        'n_threads': str(DFLT_N_THREADS),
-        'overwrite_option': DFLT_OVERWRITE_OPTION,  # Skip by default
-        'preserve_timestamps': str(DFLT_PRESERVE_TIMESTAMPS),
-        'fixed_height_enabled': str(DFLT_FIXED_HEIGHT_ENABLED),
-        'fixed_height_val': str(DFLT_FIXED_HEIGHT_VAL),
-      }
-    else:
+    section = self.config['DEFAULT']
+
+    def load(key, var, get, is_valid=lambda value: True, to_var=lambda value: value):
+      """Sets var from the config key; var keeps its default if the key is missing or invalid."""
+      if key not in section:
+        return  # Missing key: keep the default
       try:
-        # Set the values using the loaded configuration or defaults
-        self.ffmpeg_path.set(self.config['DEFAULT'].get('ffmpeg_path', DFLT_FFMPEG_PATH))
-        self.src_dir.set(self.config['DEFAULT'].get('src_dir', DFLT_SRC_DIR))
-        self.dst_dir.set(self.config['DEFAULT'].get('dst_dir', DFLT_DST_DIR))
-        self.overwrite_options.set(self.config['DEFAULT'].get('overwrite_option', DFLT_OVERWRITE_OPTION))
-        self.preset.set(self.config['DEFAULT'].get('preset', DFLT_PRESET))
+        value = get(key)
+        if not is_valid(value):
+          raise ValueError(value)
+        var.set(to_var(value))
+      except (ValueError, configparser.Error):
+        logging.warning(f"Invalid config value {key} = {section.get(key, raw=True)} (using {var.get()!r})")
 
-        try:
-          tempo_val = float(self.config['DEFAULT'].get('tempo', str(DFLT_TEMPO)))
-          if tempo_val <= MIN_TEMPO or tempo_val > MAX_TEMPO:
-            tempo_val = DFLT_TEMPO
-        except ValueError:
-          tempo_val = DFLT_TEMPO
-        self.tempo.set(tempo_val)
-
-        try:
-          n_threads_val = int(self.config['DEFAULT'].get('n_threads', str(DFLT_N_THREADS)))
-          if n_threads_val < 1 or n_threads_val > DFLT_N_THREADS_MAX:
-             n_threads_val = DFLT_N_THREADS
-        except ValueError:
-          n_threads_val = DFLT_N_THREADS
-        self.n_threads.set(n_threads_val)
-
-        try:
-          crf_val = int(self.config['DEFAULT'].get('crf', str(DFLT_CRF)))
-          if crf_val < MIN_CRF or crf_val > MAX_CRF:
-            crf_val = DFLT_CRF
-        except ValueError:
-          crf_val = DFLT_CRF
-        self.crf.set(str(crf_val))
-
-        try:
-          vf_scale_val = float(self.config['DEFAULT'].get('vf_scale', str(DFLT_VF_SCALE)))
-          if vf_scale_val < MIN_VF_SCALE or vf_scale_val > MAX_VF_SCALE:
-            vf_scale_val = DFLT_VF_SCALE
-        except ValueError:
-          vf_scale_val = DFLT_VF_SCALE
-        self.vf_scale.set(str(vf_scale_val))
-
-        import re
-        ab_val = self.config['DEFAULT'].get('audio_bitrate', DFLT_AUDIO_BITRATE)
-        if not ab_val or not re.match(r'^\d+[kKmM]$', ab_val):
-          ab_val = DFLT_AUDIO_BITRATE
-        self.audio_bitrate.set(ab_val)
-
-        cp_val = self.config['DEFAULT'].get('custom_preset', DFLT_CUSTOM_PRESET)
-        valid_presets = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"]
-        if cp_val not in valid_presets:
-          cp_val = DFLT_CUSTOM_PRESET
-        self.custom_preset.set(cp_val)
-
-        tune_en_val = self.config['DEFAULT'].getboolean('tune_enabled', DFLT_TUNE_ENABLED)
-        self.tune_enabled.set(tune_en_val)
-
-        ct_val = self.config['DEFAULT'].get('custom_tune', DFLT_CUSTOM_TUNE)
-        valid_tunes = ["film", "animation", "grain", "stillimage", "psnr", "ssim", "fastdecode", "zerolatency"]
-        if ct_val not in valid_tunes:
-          ct_val = DFLT_CUSTOM_TUNE
-        self.custom_tune.set(ct_val)
-
-        pt_val = self.config['DEFAULT'].getboolean('preserve_timestamps', DFLT_PRESERVE_TIMESTAMPS)
-        self.preserve_timestamps.set(pt_val)
-
-        fh_en_val = self.config['DEFAULT'].getboolean('fixed_height_enabled', DFLT_FIXED_HEIGHT_ENABLED)
-        self.fixed_height_enabled.set(fh_en_val)
-
-        try:
-          fh_val = int(self.config['DEFAULT'].get('fixed_height_val', str(DFLT_FIXED_HEIGHT_VAL)))
-          if fh_val < 2:
-            fh_val = DFLT_FIXED_HEIGHT_VAL
-        except ValueError:
-          fh_val = DFLT_FIXED_HEIGHT_VAL
-        self.fixed_height_val.set(str(fh_val))
-
-        fps_en_val = self.config['DEFAULT'].getboolean('fps_enabled', DFLT_FPS_ENABLED)
-        self.fps_enabled.set(fps_en_val)
-
-        try:
-          fps_val = int(self.config['DEFAULT'].get('fps_val', str(DFLT_FPS_VAL)))
-          if fps_val < MIN_FPS or fps_val > MAX_FPS:
-            fps_val = DFLT_FPS_VAL
-        except ValueError:
-          fps_val = DFLT_FPS_VAL
-        self.fps_val.set(str(fps_val))
-
-        adj_fps_val = self.config['DEFAULT'].getboolean('adjust_fps_enabled', DFLT_ADJUST_FPS_ENABLED)
-        self.adjust_fps_enabled.set(adj_fps_val)
-      except Exception as e:
-        messagebox.showerror("Config Error", f"Could not load config file: {e}")
+    # Each key is parsed on its own, so one bad value does not stop the others from loading
+    load('ffmpeg_path', self.ffmpeg_path, section.get)
+    load('src_dir', self.src_dir, section.get)
+    load('dst_dir', self.dst_dir, section.get)
+    load('overwrite_option', self.overwrite_options, section.get, lambda v: v in OVERWRITE_OPTIONS)
+    load('preset', self.preset, section.get, lambda v: v in PRESETS)
+    load('tempo', self.tempo, section.getfloat, lambda v: MIN_TEMPO < v <= MAX_TEMPO)
+    load('n_threads', self.n_threads, section.getint, lambda v: 1 <= v <= DFLT_N_THREADS_MAX)
+    load('crf', self.crf, section.getint, lambda v: MIN_CRF <= v <= MAX_CRF, str)
+    load('vf_scale', self.vf_scale, section.getfloat, lambda v: MIN_VF_SCALE <= v <= MAX_VF_SCALE, str)
+    load('audio_bitrate', self.audio_bitrate, section.get, lambda v: re.match(r'^\d+[kKmM]$', v))
+    load('custom_preset', self.custom_preset, section.get, lambda v: v in FFMPEG_PRESETS)
+    load('tune_enabled', self.tune_enabled, section.getboolean)
+    load('custom_tune', self.custom_tune, section.get, lambda v: v in FFMPEG_TUNES)
+    load('preserve_timestamps', self.preserve_timestamps, section.getboolean)
+    load('fixed_height_enabled', self.fixed_height_enabled, section.getboolean)
+    load('fixed_height_val', self.fixed_height_val, section.getint, lambda v: v >= 2, str)
+    load('fps_enabled', self.fps_enabled, section.getboolean)
+    load('fps_val', self.fps_val, section.getint, lambda v: MIN_FPS <= v <= MAX_FPS, str)
+    load('adjust_fps_enabled', self.adjust_fps_enabled, section.getboolean)
 
 
   #############################################################################
@@ -613,7 +549,7 @@ class VideoProcessor:
 
     self.overwrite_options_combobox = ttk.Combobox(file_opts_frame,
       textvariable=self.overwrite_options,
-      values=[ "Skip existing files", "Overwrite existing files", "Rename existing files"],
+      values=OVERWRITE_OPTIONS,
       state="readonly")
     self.overwrite_options_combobox.pack(side=tk.LEFT)
 
@@ -627,7 +563,7 @@ class VideoProcessor:
 
     self.preset_combobox = ttk.Combobox(preset_frame,
       textvariable=self.preset,
-      values=["Preset1: Slow", "Preset2: Fast", "Preset3: Custom"],
+      values=PRESETS,
       state="readonly", width=15)
     self.preset_combobox.pack(side=tk.LEFT)
     self.preset_combobox.bind("<<ComboboxSelected>>", self.on_preset_change)
@@ -638,7 +574,7 @@ class VideoProcessor:
     ttk.Label(self.custom_opts_frame, text="FFMPEG Preset:").pack(side=tk.LEFT, padx=(0, 2))
     self.custom_preset_combobox = ttk.Combobox(self.custom_opts_frame,
       textvariable=self.custom_preset,
-      values=["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"],
+      values=FFMPEG_PRESETS,
       state="readonly", width=9)
     self.custom_preset_combobox.pack(side=tk.LEFT, padx=(0, 10))
 
@@ -647,7 +583,7 @@ class VideoProcessor:
 
     self.custom_tune_combobox = ttk.Combobox(self.custom_opts_frame,
       textvariable=self.custom_tune,
-      values=["film", "animation", "grain", "stillimage", "psnr", "ssim", "fastdecode", "zerolatency"],
+      values=FFMPEG_TUNES,
       state="readonly", width=11)
     self.custom_tune_combobox.pack(side=tk.LEFT, padx=(0, 10))
     self.on_tune_toggle()
@@ -1743,6 +1679,10 @@ class VideoProcessor:
     if not success:
       messagebox.showerror("Executable Not Found", error_msg)
       return
+
+    # Safety net: with 0 worker threads finish_processing() would never run
+    if self.n_threads.get() < 1:
+      self.n_threads.set(1)
 
     self.status_text.config(state=tk.NORMAL)
     self.status_text.delete(1.0, tk.END)
