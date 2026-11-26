@@ -183,7 +183,8 @@ class VideoProcessor:
       str(video_path),
     ]
     try:
-      result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+      result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                              encoding='utf-8', errors='replace', check=True)
       data = json.loads(result.stdout)
     except subprocess.CalledProcessError as e:
       logging.error(f"ffprobe failed for {video_path}: {e.stderr.strip()}")
@@ -216,6 +217,7 @@ class VideoProcessor:
     """
     cmd = [
       str(ffmpeg_bin),
+      "-nostdin",  # Never read (interactive commands) from stdin
       "-hide_banner",
       "-loglevel", "error",
       "-i", str(video_path),
@@ -225,10 +227,11 @@ class VideoProcessor:
     ]
     logging.debug(f"  Extract: {' '.join(cmd)}")
     try:
-      subprocess.run(cmd, check=True, capture_output=True)
+      subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                     encoding='utf-8', errors='replace', check=True)
       return True
     except subprocess.CalledProcessError as e:
-      logging.warning(f"  Extraction failed (stream s:{subtitle_index}): {e.stderr.decode().strip()}")
+      logging.warning(f"  Extraction failed (stream s:{subtitle_index}): {e.stderr.strip()}")
       return False
 
 
@@ -753,7 +756,8 @@ class VideoProcessor:
         '-of', 'json',
         src_file_path
       ]
-      rslt = subprocess.run(ffprobe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+      rslt = subprocess.run(ffprobe_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            encoding='utf-8', errors='replace', check=True)
       info = json.loads(rslt.stdout)
       total_seconds = int(float(info['format']['duration']))  # seconds
 
@@ -888,6 +892,7 @@ class VideoProcessor:
 
       ffmpeg_command = [
         str(self.ffmpeg_path.get()),
+        "-nostdin",  # Never read (interactive commands) from stdin
         # Input Options (must be before -i)
         "-fflags", "+genpts",
         # General options
@@ -929,6 +934,7 @@ class VideoProcessor:
     elif preset_choice == "Preset2: Fast":
       ffmpeg_command = [
         str(self.ffmpeg_path.get()),
+        "-nostdin",  # Never read (interactive commands) from stdin
         # Input Options (must be before -i)
         "-fflags", "+genpts",
         # General options
@@ -964,6 +970,7 @@ class VideoProcessor:
       # Default to Preset1: Slow
       ffmpeg_command = [
         str(self.ffmpeg_path.get()),
+        "-nostdin",  # Never read (interactive commands) from stdin
         # Input Options (must be before -i)
         "-fflags", "+genpts",
         # General options
@@ -1403,6 +1410,7 @@ class VideoProcessor:
       # Start FFMPEG process in binary mode for each file (n_threads)
       process = subprocess.Popen(
         ffmpeg_command,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         # The progress is piped to stdout, so we need to make sure the stderr buffer doesn't fill up
