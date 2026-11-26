@@ -84,13 +84,20 @@ def parse_args(argv):
 
 
 def write_err(text):
-    sys.stderr.write(text)
-    sys.stderr.flush()
+    sys.stderr.buffer.write(text.encode("utf-8"))  # Like ffmpeg: UTF-8, whatever the code page
+    sys.stderr.buffer.flush()
 
 
 def write_out(text):
-    sys.stdout.write(text)
-    sys.stdout.flush()
+    sys.stdout.buffer.write(text.encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
+def write_raw_err(spec):
+    """Writes the spec's raw stderr bytes (if any)."""
+    if spec["stderr_hex"]:
+        sys.stderr.buffer.write(bytes.fromhex(spec["stderr_hex"]) + b"\n")
+        sys.stderr.buffer.flush()
 
 
 def ffprobe(argv):
@@ -106,6 +113,7 @@ def ffprobe(argv):
     if spec["probe_delay"]:
         time.sleep(float(spec["probe_delay"]))
     if spec["probe_fail"]:
+        write_raw_err(spec)
         write_err(f"{src}: fake probe failure\n")
         return 1
     if "s" in opts.get("-select_streams", []):  # Subtitle stream listing
@@ -130,6 +138,7 @@ def ffprobe(argv):
 def extract_subtitle(spec, sub_map, dst):
     n = int(sub_map.split(":")[-1])
     if spec["extract_fail"] or n >= len(spec["subs"]):
+        write_raw_err(spec)
         write_err(f"fake ffmpeg: cannot extract subtitle stream {n}\n")
         return 1
     with open(dst, "w", encoding="utf-8") as f:
