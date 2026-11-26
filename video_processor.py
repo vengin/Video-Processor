@@ -339,6 +339,10 @@ class VideoProcessor:
 
   #############################################################################
   def __init__(self, master):
+    # Set up file logging first: logging anything earlier installs an implicit
+    # stderr handler, which turns the later basicConfig(filename=...) into a no-op
+    self.setup_logging('INFO')  # 'INFO' or 'DEBUG' for more detailed logging
+
     self.master = master
     master.title("Video Compression Processor")
 
@@ -406,7 +410,6 @@ class VideoProcessor:
     # Bind the save_config method to the window close event.
     self.master.protocol("WM_DELETE_WINDOW", self.on_closing)
 
-    self.setup_logging('INFO')  # 'INFO' or 'DEBUG' for more detailed logging
     logging.info("VideoProcessor initialized")
 
     self.status_update_queue = queue.Queue()
