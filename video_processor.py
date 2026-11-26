@@ -62,6 +62,7 @@ MAX_VF_SCALE = 1.0
 MIN_TEMPO = 0.1
 MAX_TEMPO = 2.0
 GUI_TIMEOUT = 0.3 # in seconds
+GUI_PUMP_INTERVAL = 50 # in ms; how often the main thread drains the GUI event queue
 UPDATE_STATUS_TIMEOUT = 1 # in seconds
 THREAD_PROGRESS_TIMEOUT = 300  # seconds (0 to disable)
 
@@ -77,6 +78,19 @@ IMAGE_SUB_CODECS = {
 
 
 #############################################################################
+class Flag:
+  """Boolean flag readable/settable from any thread (unlike tk.BooleanVar, which is Tk state)."""
+  def __init__(self, value=False):
+    self._value = bool(value)
+
+  def get(self):
+    return self._value
+
+  def set(self, value):
+    self._value = bool(value)
+
+
+#############################################################################
 class CustomProgressBar(tk.Canvas):
   """
   Custom progress bar class for displaying processing progress.
@@ -86,8 +100,8 @@ class CustomProgressBar(tk.Canvas):
     super().__init__(master, *args, **kwargs)
     self.progress_var = tk.DoubleVar()
     self.filename_var = tk.StringVar()
-    self.paused = tk.BooleanVar(value=False)
-    self.cancelled = tk.BooleanVar(value=False)
+    self.paused = Flag(False)  # Set by the GUI (pause/cancel) and read by worker threads
+    self.cancelled = Flag(False)
     self.relative_path = None
     self.paused_filename = None  # Filename captured at pause time
 
@@ -153,12 +167,17 @@ class CustomProgressBar(tk.Canvas):
 
   #############################################################################
   def prepare_new_file(self, display_text):
-    """Prepares the progress bar for a new file by resetting its state."""
+    """Prepares the progress bar for a new file (main thread; see reset_flags())."""
     self.filename_var.set(display_text)
     self.progress_var.set(0)
+    self.draw_progress_bar()
+
+
+  #############################################################################
+  def reset_flags(self):
+    """Resets the pause/cancel state for a new file (any thread)."""
     self.paused.set(False)
     self.cancelled.set(False)
-    self.draw_progress_bar()
 
 
 #############################################################################
@@ -411,7 +430,8 @@ class VideoProcessor:
     self.create_widgets()
     # Initialize threading components
     self.queue = queue.Queue()
-    self.gui_queue = queue.Queue()  # Queue for GUI updates
+    # Worker threads never touch Tk: they post plain-data events here, drained by process_gui_queue()
+    self.gui_queue = queue.Queue()
     self.threads = []
 
     # Bind the save_config method to the window close event.
@@ -419,10 +439,8 @@ class VideoProcessor:
 
     logging.info("VideoProcessor initialized")
 
-    self.status_update_queue = queue.Queue()
-    self.status_update_thread = threading.Thread(target=self.process_status_updates, daemon=True) # Explicitly set daemon
-    self.status_update_thread.start()
-    logging.info("Status update thread started.")
+    self.gui_pump_id = None  # after() id of the scheduled process_gui_queue() call
+    self.finish_processing_lock = threading.Lock()  # Lock for finish_processing guard
 
     # Using this flag for more gracefull shutdown, if closing application while files are still processed
     self._shutdown_event = threading.Event() # False
@@ -1254,9 +1272,7 @@ class VideoProcessor:
                   self.processed_seconds_arr[relative_path] = processed_seconds
 
                 progress = min(100, (processed_seconds / dst_time) * 100) if dst_time > 0 else 0
-                progress_bar.set_progress(progress)
-                self.master.update_idletasks()
-                self.update_total_progress(relative_path)
+                self.post_bar(progress_bar, progress=progress)
                 logging.debug(f"{relative_path}: processed_us={processed_us}, processed_seconds/dst_time = {processed_seconds:.1f}/{dst_time:.1f} = {(processed_seconds / dst_time * 100):.1f}" )
               except (ValueError, IndexError) as e:
                 logging.warning(f"Could not parse progress line: {line.strip()} - {e}")
@@ -1279,6 +1295,7 @@ class VideoProcessor:
           if accumulated_idle > THREAD_PROGRESS_TIMEOUT:
             process.kill()
             progress_bar.cancelled.set(True)
+            self.gui_queue.put(("redraw", progress_bar))
             raise TimeoutError(f"Processing timeout. No progress for {THREAD_PROGRESS_TIMEOUT} seconds.")
 
     except TimeoutError:
@@ -1290,8 +1307,7 @@ class VideoProcessor:
     finally:
       # Check if the process was cancelled
       if not progress_bar.cancelled.get():
-        progress_bar.set_progress(100)
-      self.master.update_idletasks()
+        self.post_bar(progress_bar, progress=100)
       # stdout/stderr EOF does not mean ffmpeg has exited: wait for its exit code
       return_code = None
       while True:
@@ -1307,15 +1323,15 @@ class VideoProcessor:
 
 
   #############################################################################
-  def update_total_progress(self, relative_path=None):
-    """Updates the total progress bar based on cumulative processed size."""
+  def update_total_progress(self, relative_path=None, force=False):
+    """Updates the total progress bar based on cumulative processed size (main thread only)."""
     if self._shutdown_event.is_set():
       return
 
     current_time = time.time()
 
-    # Only update GUI at specified intervals >= GUI_TIMEOUT
-    if not hasattr(self, '_last_progress_update') or \
+    # Only update GUI at specified intervals >= GUI_TIMEOUT (or when a file finished)
+    if force or not hasattr(self, '_last_progress_update') or \
        (current_time - self._last_progress_update) >= GUI_TIMEOUT:
       self._last_progress_update = current_time
 
@@ -1345,10 +1361,6 @@ class VideoProcessor:
         total_progress_message = f"100%  {files_done}/{self.total_files}"
         self.total_progress.set_progress(100)
         self.total_progress.set_display_text(total_progress_message)
-        try:
-          self.master.after(100, self.finish_processing)
-        except tk.TclError:
-          logging.debug("GUI already closed, skipping final progress update")
 
 
   #############################################################################
@@ -1374,8 +1386,7 @@ class VideoProcessor:
     try:
       # if dst_file_path is None:  # Skip file
       if self.file_info[relative_path]["skipped"]:
-        progress_bar.set_display_text(relative_path)
-        progress_bar.set_progress(100)
+        self.post_bar(progress_bar, relative_path, 100)
         return  # Do not process, if the file should be skipped
 
       # Destination was resolved at scan time (no destination decisions in worker threads)
@@ -1383,14 +1394,13 @@ class VideoProcessor:
       if not self.file_info[relative_path]["replace_existing"] and os.path.exists(out_path):
         # Skip: the output appeared after the scan
         msg = f"Skipping: {relative_path}"
-        self.status_update_queue.put(msg)
+        self.post_status(msg)
         logging.debug(msg)
-        progress_bar.set_display_text(relative_path)
-        progress_bar.set_progress(100)
+        self.post_bar(progress_bar, relative_path, 100)
         with self.processed_files_lock:
           self.skipped_files += 1
         return
-      self.status_update_queue.put(self.file_info[relative_path]["msg"])
+      self.post_status(self.file_info[relative_path]["msg"])
       logging.debug(self.file_info[relative_path]["msg"])
       # Last line of defence: never let ffmpeg overwrite its own input (checked before dst_file_path
       # is set, so the error handler below never removes the source as an "incomplete output")
@@ -1409,7 +1419,8 @@ class VideoProcessor:
       dst_time = file_data["duration"]
 
       # Display processed filename in progress bar
-      progress_bar.prepare_new_file(os.path.basename(dst_file_path))
+      progress_bar.reset_flags()
+      self.gui_queue.put(("prepare", progress_bar, os.path.basename(dst_file_path)))
       progress_bar.relative_path = relative_path
 
       rescaled_subs = []
@@ -1470,7 +1481,7 @@ class VideoProcessor:
           raise RuntimeError(f"ffmpeg exited with code {return_code}" + (f": {last_err_msg}" if last_err_msg else ""))
         if os.path.isfile(tmp_dst_path) and os.path.getsize(tmp_dst_path) > 0:
           os.replace(tmp_dst_path, dst_file_path)  # Only complete outputs get the final name
-          self.status_update_queue.put({"append_to": f"Processing: {relative_path}", "message": " | Done"})
+          self.post_status(" | Done", append_to=f"Processing: {relative_path}")
           with self.processed_files_lock:
             self.processed_files += 1
         else:
@@ -1497,8 +1508,6 @@ class VideoProcessor:
           except Exception as e:
             logging.warning(f"Failed to preserve modification time for {relative_path}: {e}")
 
-      self.master.update_idletasks()
-
       # Remove process from active processes list
       with self.processes_lock:
         if process.pid in self.active_processes:
@@ -1507,10 +1516,10 @@ class VideoProcessor:
           del self.progress_bar_to_pid[progress_bar]
 
     except Exception as e:
-      self.status_update_queue.put({"append_to": f"Processing: {relative_path}", "message": " | Error"})
+      self.post_status(" | Error", append_to=f"Processing: {relative_path}")
       msg = f"Error processing {relative_path}: {e}"
       logging.exception(msg)
-      self.status_update_queue.put(msg)
+      self.post_status(msg)
       with self.processed_files_lock:
         self.error_files += 1
 
@@ -1527,7 +1536,7 @@ class VideoProcessor:
           os.remove(tmp_dst_path)
           rm_msg = f"Removed incomplete file: {tmp_dst_path}"
           logging.info(rm_msg)
-          self.status_update_queue.put(rm_msg)
+          self.post_status(rm_msg)
       except Exception as rm_e:
         logging.warning(f"Failed to remove incomplete file {tmp_dst_path}: {rm_e}")
 
@@ -1541,8 +1550,7 @@ class VideoProcessor:
           del self.active_processes[process.pid]
         if progress_bar in self.progress_bar_to_pid:
             del self.progress_bar_to_pid[progress_bar]
-      if not self._shutdown_event.is_set():
-        self.update_total_progress(relative_path) # Update total progress after each file
+      self.gui_queue.put(("file_done",))  # Main thread updates the total progress
 
 
   #############################################################################
@@ -1617,7 +1625,7 @@ class VideoProcessor:
             else:
               msg = f"Could not get media file metadata for {full_path}"
               logging.error(msg)
-              self.status_update_queue.put(msg)
+              self.post_status(msg)
               with self.processed_files_lock:
                 self.error_files += 1
               # Ensure file_info is populated even on failure to avoid KeyError later
@@ -1697,13 +1705,8 @@ class VideoProcessor:
         self.queue.task_done()  # Ensure task is marked as done even on error
         continue
 
-    with self.processed_files_lock:
-      self.active_threads -= 1
-      if self.active_threads == 0 and not self._shutdown_event.is_set():
-        try:
-          self.master.after(100, self.finish_processing)
-        except tk.TclError:
-          logging.debug("GUI already closed, skipping finish_processing call")
+    # Last event of this worker; process_gui_queue() finishes processing after the last one
+    self.gui_queue.put(("worker_done",))
 
 
   #############################################################################
@@ -1711,6 +1714,7 @@ class VideoProcessor:
     """Handles window closing event, saving configuration."""
     logging.info("Starting application shutdown sequence...")
     self._shutdown_event.set() # True
+    self.stop_gui_pump()
     try:
       self.save_config()
     except Exception as e:  # A failed save must never keep the window from closing
@@ -1740,23 +1744,6 @@ class VideoProcessor:
       thread.join(timeout=0.01)
       if thread.is_alive():
         logging.warning(f"Worker thread {thread.name} failed to stop gracefully")
-
-    # Clear status update queue
-    while not self.status_update_queue.empty():
-      try:
-        self.status_update_queue.get_nowait()
-        self.status_update_queue.task_done()  # Mark task as done
-      except queue.Empty:
-        break
-
-    # Stop status update thread
-    self.status_update_queue.put(None)
-    try:
-      self.status_update_thread.join(timeout=0.2)
-      if self.status_update_thread.is_alive():
-        logging.warning("Status update thread failed to stop gracefully")
-    except Exception as e:
-      logging.error(f"Error joining status update thread: {e}")
 
     self.master.destroy()
     logging.info("Application shutdown complete")
@@ -1851,6 +1838,7 @@ class VideoProcessor:
     self.master.update_idletasks()
     logging.info(msg)
     self.start_process_files_threads()
+    self.start_gui_pump()
 
 
   #############################################################################
@@ -1901,9 +1889,10 @@ class VideoProcessor:
   #############################################################################
   def finish_processing(self, calc_time=True):
     """Handles processing completion."""
-    if self.processing_complete:
-      return
-    self.processing_complete = True
+    with self.finish_processing_lock:
+      if self.processing_complete:
+        return
+      self.processing_complete = True
     #
     processing_time_str = ""
     if (calc_time == True):
@@ -2035,30 +2024,76 @@ class VideoProcessor:
 
 
   #############################################################################
-  def process_status_updates(self):
-    """Processes status updates from the queue."""
-    while True:
+  def post_status(self, message, append_to=None, remove=None):
+    """Queues a status message (any thread); process_gui_queue() shows it (see update_status)."""
+    self.gui_queue.put(("status", message, {"append_to": append_to, "remove": remove}))
+
+
+  #############################################################################
+  def post_bar(self, progress_bar, text=None, progress=None):
+    """Queues a progress bar text/progress update (any thread)."""
+    if text is not None:
+      self.gui_queue.put(("text", progress_bar, text))
+    if progress is not None:
+      self.gui_queue.put(("progress", progress_bar, progress))
+
+
+  #############################################################################
+  def start_gui_pump(self):
+    """Starts draining the GUI event queue on the main thread."""
+    if self.gui_pump_id is None:
+      self.gui_pump_id = self.master.after(GUI_PUMP_INTERVAL, self.process_gui_queue)
+
+
+  #############################################################################
+  def stop_gui_pump(self):
+    """Stops the GUI event pump (main thread)."""
+    if self.gui_pump_id is not None:
       try:
-        message = self.status_update_queue.get(timeout=0.1)  # Short timeout to avoid blocking indefinitely
-        if message is None: # Check for exit signal
-          break
+        self.master.after_cancel(self.gui_pump_id)
+      except tk.TclError:
+        pass
+      self.gui_pump_id = None
 
-        if isinstance(message, dict):
-          self.master.after(0, lambda m=message: self.update_status(
-            m.get('message', ''),
-            append_to=m.get('append_to'),
-            remove=m.get('remove')))
-        else:
-          self.master.after(0, lambda m=message: self.update_status(m))
 
-        self.status_update_queue.task_done()
-      except queue.Empty:
-        if self._shutdown_event.is_set():
+  #############################################################################
+  def process_gui_queue(self):
+    """Main thread: applies the events posted by worker threads, then reschedules itself."""
+    self.gui_pump_id = None
+    if self._shutdown_event.is_set():
+      return
+    file_done = False
+    all_done = False
+    try:
+      while True:
+        try:
+          event = self.gui_queue.get_nowait()
+        except queue.Empty:
           break
-        continue
-      except Exception as e:
-        logging.exception("Error in status update thread: %s", e)
-        break
+        kind = event[0]
+        if kind == "status":
+          self.update_status(event[1], **event[2])
+        elif kind == "progress":
+          event[1].set_progress(event[2])
+        elif kind == "text":
+          event[1].set_display_text(event[2])
+        elif kind == "prepare":
+          event[1].prepare_new_file(event[2])
+        elif kind == "redraw":
+          event[1].draw_progress_bar()
+        elif kind == "file_done":
+          file_done = True
+        elif kind == "worker_done":
+          self.active_threads -= 1
+          all_done = self.active_threads <= 0  # Events are FIFO: every earlier event was applied
+      self.update_total_progress(force=file_done)
+      if all_done:
+        self.finish_processing()
+        return  # Nothing left to pump for this run
+    except tk.TclError as e:
+      logging.debug(f"GUI already closed, stopping GUI updates: {e}")
+      return
+    self.gui_pump_id = self.master.after(GUI_PUMP_INTERVAL, self.process_gui_queue)
 
 
   #############################################################################
@@ -2098,6 +2133,8 @@ class VideoProcessor:
           progress_bar.draw_progress_bar()
 
         if messagebox.askyesno("Cancel Processing?", f"Are you sure you want to Cancel process for {filename}?"):
+          # Flag first: the worker must see "cancelled" (not an error) as soon as ffmpeg exits
+          progress_bar.cancelled.set(True)
           try:
             p.kill()
             # Wait for the process to terminate to release file locks
@@ -2108,13 +2145,12 @@ class VideoProcessor:
           except psutil.TimeoutExpired:
             logging.warning(f"Process {pid} did not terminate within the timeout.")
 
-          progress_bar.cancelled.set(True)
           progress_bar.draw_progress_bar()
           with self.processed_files_lock:
             self.cancelled_files += 1
           msg = f"Cancelled processing {filename}"
           logging.info(msg)
-          self.status_update_queue.put(msg)
+          self.update_status(msg)
 
           # The worker renames this file's partial output to '<name>_cancelled<ext>'
 
@@ -2124,8 +2160,7 @@ class VideoProcessor:
           if progress_bar in self.progress_bar_to_pid:
             del self.progress_bar_to_pid[progress_bar]
 
-          # Since a slot is now free, try to start a new task
-          self.start_new_task_if_needed()
+          # The worker of this progress bar continues with the next queued file
         else:
           if not was_paused:
             p.resume()
@@ -2136,22 +2171,6 @@ class VideoProcessor:
         logging.warning(f"Process with PID {pid} not found for cancellation.")
       except Exception as e:
         logging.error(f"Error killing process {pid}: {e}")
-
-
-  #############################################################################
-  def start_new_task_if_needed(self):
-    """Checks if a new task can be started and starts one."""
-    with self.processed_files_lock:
-     if not self.queue.empty() and self.active_threads < self.n_threads.get():
-       # Find a free progress bar
-       for i, pb in enumerate(self.progress_bars):
-         if pb not in self.progress_bar_to_pid:
-           thread = threading.Thread(target=self.worker, args=(i,), name=f"Worker-{i}")
-           thread.daemon = True
-           self.threads.append(thread)
-           thread.start()
-           self.active_threads += 1
-           break
 
 
   #############################################################################
@@ -2177,13 +2196,13 @@ class VideoProcessor:
           logging.info(f"Resumed processing {filename}")
           paused_key = progress_bar.paused_filename or status_key
           progress_bar.paused_filename = None
-          self.status_update_queue.put({"append_to": f"Processing: {paused_key}", "remove": " | Paused"})
+          self.update_status("", append_to=f"Processing: {paused_key}", remove=" | Paused")
         else:
           p.suspend()
           progress_bar.paused.set(True)
           progress_bar.paused_filename = status_key
           logging.info(f"Paused processing {filename}")
-          self.status_update_queue.put({"append_to": f"Processing: {status_key}", "message": " | Paused"})
+          self.update_status(" | Paused", append_to=f"Processing: {status_key}")
         progress_bar.draw_progress_bar()  # Redraw to reflect color change
       except psutil.NoSuchProcess:
         logging.warning(f"Process with PID {pid} not found for pause/resume.")
