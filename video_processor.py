@@ -437,6 +437,33 @@ class VideoProcessor:
 
 
   #############################################################################
+  def real_path_key(self, path):
+    """Normalised real path, used to compare paths (case, links, trailing slash)."""
+    return os.path.normcase(os.path.realpath(path))
+
+
+  #############################################################################
+  def validate_dirs(self):
+    """Checks source/destination folders. Shows an error and returns False if invalid."""
+    src_dir = self.src_dir.get().strip()
+    dst_dir = self.dst_dir.get().strip()
+    msg = None
+    if not src_dir:
+      msg = "Please select a source folder."
+    elif not os.path.isdir(self.resolve_path(src_dir)):
+      msg = f"Source folder does not exist: {self.resolve_path(src_dir)}"
+    elif not dst_dir:
+      msg = "Please select a destination folder."
+    elif self.real_path_key(self.resolve_path(src_dir)) == self.real_path_key(self.resolve_path(dst_dir)):
+      msg = "Destination folder must differ from the source folder (source files would be overwritten)."
+    if msg:
+      logging.error(msg)
+      messagebox.showerror("Invalid Folder", msg)
+      return False
+    return True
+
+
+  #############################################################################
   def load_config(self):
     """Loads config from video_processor_config.ini. Missing or invalid keys keep their defaults."""
     if not self.config.read(DFLT_CONFIG_FILE):
@@ -656,7 +683,7 @@ class VideoProcessor:
   #############################################################################
   def browse_dst_dir(self):
     """Opens a directory selection dialog for the destination directory."""
-    directory = filedialog.askdirectory(initialdir=self.resolve_path(self.dst_dir.get()))
+    directory = filedialog.askdirectory(initialdir=self.resolve_path(self.dst_dir.get().strip()))
     if directory:  # Check if a directory was selected
       self.dst_dir.set(os.path.normpath(directory))
 
@@ -793,7 +820,7 @@ class VideoProcessor:
     overwrite_option = self.overwrite_options.get()
     dst_relative_path_base, ext = os.path.splitext(relative_path)
     dst_relative_path = dst_relative_path_base + ext
-    resolved_dst_dir = self.resolve_path(self.dst_dir.get())
+    resolved_dst_dir = self.resolve_path(self.dst_dir.get().strip())
     dst_file_path = os.path.join(resolved_dst_dir, dst_relative_path)
     if os.path.exists(dst_file_path):
       if overwrite_option == "Overwrite existing files":  # Overwrite existing
@@ -1365,9 +1392,13 @@ class VideoProcessor:
         progress_bar.set_progress(100)
         return  # Do not process, if the file should be skipped
 
-      resolved_dst_dir = self.resolve_path(self.dst_dir.get())
-      dst_file_path = os.path.join(resolved_dst_dir, relative_path)
-      dst_file_path = self.handle_overwrite(dst_file_path, relative_path)
+      resolved_dst_dir = self.resolve_path(self.dst_dir.get().strip())
+      out_path = self.handle_overwrite(os.path.join(resolved_dst_dir, relative_path), relative_path)
+      # Last line of defence: never let ffmpeg overwrite its own input (checked before dst_file_path
+      # is set, so the error handler below never removes the source as an "incomplete output")
+      if out_path and self.real_path_key(out_path) == self.real_path_key(src_file_path):
+        raise ValueError("output file would overwrite the source file")
+      dst_file_path = out_path
       os.makedirs(os.path.dirname(dst_file_path), exist_ok=True)
 
 
@@ -1522,7 +1553,7 @@ class VideoProcessor:
   #############################################################################
   def queue_media_files(self):
     """Find, count, queue video files, and pre-calculate output sizes."""
-    src_dir = self.src_dir.get()
+    src_dir = self.src_dir.get().strip()
     self.total_files = 0
     self.total_src_sz = 0
     self.queue = queue.Queue()
@@ -1534,9 +1565,12 @@ class VideoProcessor:
     last_update_time = time.time()
 
     resolved_src_dir = self.resolve_path(src_dir)
-    resolved_dst_dir = self.resolve_path(self.dst_dir.get())
+    resolved_dst_dir = self.resolve_path(self.dst_dir.get().strip())
+    dst_dir_key = self.real_path_key(resolved_dst_dir)
 
-    for root, _, files in os.walk(resolved_src_dir):
+    for root, dirs, files in os.walk(resolved_src_dir):
+      # Destination inside the source tree: do not pick up its outputs as inputs
+      dirs[:] = [d for d in dirs if self.real_path_key(os.path.join(root, d)) != dst_dir_key]
       for file in files:
         if file.lower().endswith(VID_EXT):
           full_path = os.path.join(root, file)
@@ -1723,6 +1757,10 @@ class VideoProcessor:
     success, error_msg = self.check_executables()
     if not success:
       messagebox.showerror("Executable Not Found", error_msg)
+      return
+
+    # Verify source/destination folders (never overwrite the sources)
+    if not self.validate_dirs():
       return
 
     # Safety net: with 0 worker threads finish_processing() would never run
@@ -2065,7 +2103,7 @@ class VideoProcessor:
 
           # Rename the partially processed file
           if progress_bar.relative_path:
-            dst_file_path = os.path.join(self.resolve_path(self.dst_dir.get()), progress_bar.relative_path)
+            dst_file_path = os.path.join(self.resolve_path(self.dst_dir.get().strip()), progress_bar.relative_path)
             if os.path.exists(dst_file_path):
               base, ext = os.path.splitext(dst_file_path)
               new_path = f"{base}_cancelled{ext}"
