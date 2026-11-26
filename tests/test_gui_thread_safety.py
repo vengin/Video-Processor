@@ -3,9 +3,6 @@ a main-thread pump (after()) drains, so no widget, variable or after() call come
 (Tkinter is not thread-safe: random freezes, 'main thread is not in main loop', TclErrors)."""
 import threading
 
-# Reads of the settings' Tk variables (removed by the settings snapshot)
-VAR_READS = {"globalgetvar", "getvar", "getboolean", "getdouble", "getint"}
-
 
 class ThreadCheckingTk:
   """Forwards everything to the real tkapp object; records accesses made from non-main threads."""
@@ -31,7 +28,7 @@ def make_checked_app(make_app, config=None):
 
 
 def worker_tk_calls(proxy):
-  return sorted({c for c in proxy.calls if c[0] not in VAR_READS})
+  return sorted(set(proxy.calls))
 
 
 def test_workers_never_touch_tk(make_app):

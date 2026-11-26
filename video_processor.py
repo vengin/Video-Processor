@@ -16,6 +16,7 @@ import psutil
 import tempfile
 import shutil
 import re
+from collections import namedtuple
 
 # Default values for the application
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -65,6 +66,12 @@ GUI_TIMEOUT = 0.3 # in seconds
 GUI_PUMP_INTERVAL = 50 # in ms; how often the main thread drains the GUI event queue
 UPDATE_STATUS_TIMEOUT = 1 # in seconds
 THREAD_PROGRESS_TIMEOUT = 300  # seconds (0 to disable)
+
+# Immutable snapshot of the processing settings, taken when a run starts (plain, validated values)
+ProcessingSettings = namedtuple("ProcessingSettings", (
+  "ffmpeg_path", "tempo", "src_dir", "dst_dir", "n_threads", "overwrite_option", "preset", "crf",
+  "vf_scale", "audio_bitrate", "custom_preset", "tune_enabled", "custom_tune", "preserve_timestamps",
+  "fixed_height_enabled", "fixed_height_val", "fps_enabled", "fps_val", "adjust_fps_enabled"))
 
 # Subtitle codecs that carry bitmap/image data and cannot be timestamp-rescaled
 IMAGE_SUB_CODECS = {
@@ -418,6 +425,8 @@ class VideoProcessor:
     self.cancelled_files = 0
     self.status_text = None
     self.start_time = None
+    self.settings = None  # ProcessingSettings of the current run (see snapshot_settings)
+    self.file_info = {}
     self.processing_complete = False
     self.processed_files_set = set()
     self.processed_dst_files_set = set()  # Track actual destination file paths
@@ -878,49 +887,30 @@ class VideoProcessor:
     # WebM requires Vorbis or Opus audio; use Opus by default
     audio_codec = "libopus" if ext_lower == ".webm" else "aac"
 
-    preset_choice = self.preset.get()
+    settings = self.settings  # Validated in snapshot_settings(); never read Tk variables here
+    preset_choice = settings.preset
 
     if preset_choice == "Preset3: Custom":
-      try:
-        crf_val = str(min(max(int(self.crf.get()), MIN_CRF), MAX_CRF))
-      except ValueError:
-        crf_val = DFLT_CRF
-        self.crf.set(crf_val)
+      crf_val = str(settings.crf)
 
-      try:
-        if self.fixed_height_enabled.get():
-          # Calculate custom vf_scale_val for this file
-          file_data = self.file_info[relative_path] if relative_path else None
-          input_height = file_data.get("height") if file_data else None
-          if input_height and input_height > 0:
-            target_height = int(self.fixed_height_val.get())
-            vf_scale_val = target_height / input_height
+      vf_scale_val = settings.vf_scale
+      if settings.fixed_height_enabled:
+        # Calculate custom vf_scale_val for this file
+        file_data = self.file_info.get(relative_path) if relative_path else None
+        input_height = file_data.get("height") if file_data else None
+        if input_height and input_height > 0:
+          if settings.fixed_height_val is not None:
+            vf_scale_val = settings.fixed_height_val / input_height
           else:
-            # Fallback if height could not be read
-            vf_scale_val = min(max(float(self.vf_scale.get()), MIN_VF_SCALE), MAX_VF_SCALE)
-        else:
-          vf_scale_val = min(max(float(self.vf_scale.get()), MIN_VF_SCALE), MAX_VF_SCALE)
-      except ValueError:
-        vf_scale_val = DFLT_VF_SCALE
-        self.vf_scale.set(str(vf_scale_val))
+            vf_scale_val = DFLT_VF_SCALE  # Invalid fixed height
+        # else: fallback to vf_scale if height could not be read
 
-      audio_br = self.audio_bitrate.get()
-      if not audio_br:
-        audio_br = DFLT_AUDIO_BITRATE
-        self.audio_bitrate.set(audio_br)
-
-      custom_preset_val = self.custom_preset.get()
-      if not custom_preset_val:
-        custom_preset_val = DFLT_CUSTOM_PRESET
-        self.custom_preset.set(custom_preset_val)
-
-      custom_tune_val = self.custom_tune.get()
-      if not custom_tune_val:
-        custom_tune_val = DFLT_CUSTOM_TUNE
-        self.custom_tune.set(custom_tune_val)
+      audio_br = settings.audio_bitrate
+      custom_preset_val = settings.custom_preset
+      custom_tune_val = settings.custom_tune
 
       ffmpeg_command = [
-        str(self.ffmpeg_path.get()),
+        str(settings.ffmpeg_path),
         "-nostdin",  # Never read (interactive commands) from stdin
         # Input Options (must be before -i)
         "-fflags", "+genpts",
@@ -955,14 +945,14 @@ class VideoProcessor:
         "-loglevel", "error",
       ]
 
-      if self.tune_enabled.get():
+      if settings.tune_enabled:
         idx = ffmpeg_command.index("-c:v")
         ffmpeg_command.insert(idx, "-tune")
         ffmpeg_command.insert(idx + 1, custom_tune_val)
 
     elif preset_choice == "Preset2: Fast":
       ffmpeg_command = [
-        str(self.ffmpeg_path.get()),
+        str(settings.ffmpeg_path),
         "-nostdin",  # Never read (interactive commands) from stdin
         # Input Options (must be before -i)
         "-fflags", "+genpts",
@@ -998,7 +988,7 @@ class VideoProcessor:
     else:
       # Default to Preset1: Slow
       ffmpeg_command = [
-        str(self.ffmpeg_path.get()),
+        str(settings.ffmpeg_path),
         "-nostdin",  # Never read (interactive commands) from stdin
         # Input Options (must be before -i)
         "-fflags", "+genpts",
@@ -1039,14 +1029,8 @@ class VideoProcessor:
                                       rescaled_subs, rescaled_subs_infos, ext_lower)
 
     # FPS limiting (Preset3 only) - append fps filter into the existing -vf chain
-    if preset_choice == "Preset3: Custom" and self.fps_enabled.get():
-      try:
-        fps_val_int = int(self.fps_val.get())
-        if fps_val_int < MIN_FPS or fps_val_int > MAX_FPS:
-          fps_val_int = DFLT_FPS_VAL
-      except ValueError:
-        fps_val_int = DFLT_FPS_VAL
-      fps_filter = f"fps={fps_val_int}"
+    if preset_choice == "Preset3: Custom" and settings.fps_enabled:
+      fps_filter = f"fps={settings.fps_val}"
       # Find existing video filter flag (-vf or -filter:v) and append fps to it.
       # If none exists yet, insert a new -filter:v before the output file.
       vf_flag = None
@@ -1062,10 +1046,10 @@ class VideoProcessor:
         out_idx = ffmpeg_command.index(dst_file_path)
         ffmpeg_command[out_idx:out_idx] = ["-filter:v", fps_filter]
 
-    if self.tempo.get() != 1.0:
+    if settings.tempo != 1.0:
       # If tempo is not 1, we need to adjust both video and audio streams
       # For video files we need to use tempo value for audio stream and PTS=1/tempo for video
-      PTS = 1 / self.tempo.get() # PTS is 1/tempo
+      PTS = 1 / settings.tempo # PTS is 1/tempo
 
       # Dynamically find the -vf flag position (robust against -tune insertion or other reordering)
       try:
@@ -1090,15 +1074,10 @@ class VideoProcessor:
       # Upsampling to fps=target*tempo BEFORE setpts gives setpts enough
       # frames to compress smoothly; the output naturally lands at target fps.
       # Priority: custom FPS value > source FPS from file_info.
-      if preset_choice == "Preset3: Custom" and self.adjust_fps_enabled.get():
-        tempo_val_local = self.tempo.get()
-        if self.fps_enabled.get():
-          try:
-            target_fps = int(self.fps_val.get())
-            if target_fps < MIN_FPS or target_fps > MAX_FPS:
-              target_fps = DFLT_FPS_VAL
-          except ValueError:
-            target_fps = DFLT_FPS_VAL
+      if preset_choice == "Preset3: Custom" and settings.adjust_fps_enabled:
+        tempo_val_local = settings.tempo
+        if settings.fps_enabled:
+          target_fps = settings.fps_val
         else:
           file_data = self.file_info.get(relative_path) if relative_path else None
           target_fps = (file_data.get("src_fps") if file_data else None) or None
@@ -1125,7 +1104,7 @@ class VideoProcessor:
         except ValueError:
           pass
 
-      tempo_val = self.tempo.get()
+      tempo_val = settings.tempo
       if af_idx is not None:
         # Prepend atempo to the existing audio filter chain
         existing_af = ffmpeg_command[af_idx + 1]
@@ -1424,9 +1403,9 @@ class VideoProcessor:
       progress_bar.relative_path = relative_path
 
       rescaled_subs = []
-      tempo_val = self.tempo.get()
+      tempo_val = self.settings.tempo
       if tempo_val != 1.0:
-        ffprobe_bin = os.path.join(os.path.dirname(self.ffmpeg_path.get()), "ffprobe.exe")
+        ffprobe_bin = os.path.join(os.path.dirname(self.settings.ffmpeg_path), "ffprobe.exe")
         streams = self.probe_subtitle_streams(src_file_path, ffprobe_bin)
         text_streams = [s for s in streams if s["codec"] not in IMAGE_SUB_CODECS]
 
@@ -1441,11 +1420,11 @@ class VideoProcessor:
             raw_path = os.path.join(tmp_dir, f"sub_{sub_idx}_raw{ext}")
             scaled_path = os.path.join(tmp_dir, f"sub_{sub_idx}_scaled{ext}")
 
-            ok = self.extract_subtitle(src_file_path, sub_idx, raw_path, self.ffmpeg_path.get())
+            ok = self.extract_subtitle(src_file_path, sub_idx, raw_path, self.settings.ffmpeg_path)
             if not ok and ext == ".ass":
               raw_path = os.path.join(tmp_dir, f"sub_{sub_idx}_raw.srt")
               scaled_path = os.path.join(tmp_dir, f"sub_{sub_idx}_scaled.srt")
-              ok = self.extract_subtitle(src_file_path, sub_idx, raw_path, self.ffmpeg_path.get())
+              ok = self.extract_subtitle(src_file_path, sub_idx, raw_path, self.settings.ffmpeg_path)
 
             if ok:
               if self.rescale_subtitle_file(raw_path, scaled_path, scale):
@@ -1497,7 +1476,7 @@ class VideoProcessor:
           logging.error(f"Failed to rename partial file {tmp_dst_path}: {e}")
 
       # Preserve modification time if enabled and process finished successfully
-      if self.preserve_timestamps.get() and not progress_bar.cancelled.get():
+      if self.settings.preserve_timestamps and not progress_bar.cancelled.get():
         if return_code == 0:
           try:
             original_mtime = os.stat(src_file_path).st_mtime
@@ -1571,7 +1550,7 @@ class VideoProcessor:
   #############################################################################
   def queue_media_files(self):
     """Find, count, queue video files, and pre-calculate output sizes."""
-    src_dir = self.src_dir.get().strip()
+    settings = self.settings  # Never read Tk variables during the scan
     self.total_files = 0
     self.total_src_sz = 0
     self.queue = queue.Queue()
@@ -1582,11 +1561,11 @@ class VideoProcessor:
 
     last_update_time = time.time()
 
-    resolved_src_dir = self.resolve_path(src_dir)
-    resolved_dst_dir = self.resolve_path(self.dst_dir.get().strip())
+    resolved_src_dir = settings.src_dir
+    resolved_dst_dir = settings.dst_dir
     dst_dir_key = self.real_path_key(resolved_dst_dir)
 
-    overwrite_option = self.overwrite_options.get()
+    overwrite_option = settings.overwrite_option
     claimed = set()  # real_path_key() of the outputs chosen in this run
 
     for root, dirs, files in os.walk(resolved_src_dir):
@@ -1613,9 +1592,9 @@ class VideoProcessor:
           else:
             claimed.add(self.real_path_key(dst_file_path))
             # Get media file metadata and calculate size
-            duration, height, src_fps, success = self.get_metadata_info(self.ffmpeg_path.get(), full_path)
+            duration, height, src_fps, success = self.get_metadata_info(settings.ffmpeg_path, full_path)
             if success:
-              duration_tempo = duration/self.tempo.get()
+              duration_tempo = duration/settings.tempo
               self.file_info[relative_path] = {"duration": duration_tempo, "height": height, "src_fps": src_fps, "skipped": False,
                 "dst": dst_file_path, "msg": dst_msg, "replace_existing": overwrite_option == "Overwrite existing files"}
               # logging.debug(f"{relative_path}: dst_est_sz_kbt={dst_est_sz_kbt}")
@@ -1658,7 +1637,7 @@ class VideoProcessor:
   #############################################################################
   def start_process_files_threads(self):
     """Starts the file processing threads."""
-    num_threads = min(self.n_threads.get(), self.total_files)
+    num_threads = min(self.settings.n_threads, self.total_files)
     self.active_threads = num_threads
 
     for i in range(num_threads):
@@ -1769,6 +1748,9 @@ class VideoProcessor:
     if self.n_threads.get() < 1:
       self.n_threads.set(1)
 
+    # From here on only the snapshot is used: later edits of the fields do not affect this run
+    self.settings = self.snapshot_settings()
+
     self.status_text.config(state=tk.NORMAL)
     self.status_text.delete(1.0, tk.END)
     self.status_text.config(state=tk.DISABLED)
@@ -1803,7 +1785,7 @@ class VideoProcessor:
       return
 
     # Create progress bars dynamically
-    n_progress_bars = min(self.total_files, self.n_threads.get())
+    n_progress_bars = min(self.total_files, self.settings.n_threads)
     self.progress_bars = []
     self.progress_bars_idx = []
     for i in range(n_progress_bars):
@@ -1839,6 +1821,46 @@ class VideoProcessor:
     logging.info(msg)
     self.start_process_files_threads()
     self.start_gui_pump()
+
+
+  #############################################################################
+  def snapshot_settings(self):
+    """Returns the current GUI settings as an immutable, validated ProcessingSettings
+    (main thread; invalid encoder values fall back to their defaults)."""
+    def parse(var, convert, default, lo=None, hi=None, clamp=False):
+      try:
+        value = convert(var.get())
+      except (ValueError, tk.TclError):
+        return default
+      if lo is not None and not lo <= value <= hi:
+        return min(max(value, lo), hi) if clamp else default
+      return value
+
+    try:
+      fixed_height_val = int(self.fixed_height_val.get())
+    except (ValueError, tk.TclError):
+      fixed_height_val = None  # Invalid: generate_ffmpeg_command() uses DFLT_VF_SCALE
+    return ProcessingSettings(
+      ffmpeg_path=str(self.ffmpeg_path.get()),
+      tempo=float(self.tempo.get()),
+      src_dir=self.resolve_path(self.src_dir.get().strip()),
+      dst_dir=self.resolve_path(self.dst_dir.get().strip()),
+      n_threads=int(self.n_threads.get()),
+      overwrite_option=self.overwrite_options.get(),
+      preset=self.preset.get(),
+      crf=parse(self.crf, int, DFLT_CRF, MIN_CRF, MAX_CRF, clamp=True),
+      vf_scale=parse(self.vf_scale, float, DFLT_VF_SCALE, MIN_VF_SCALE, MAX_VF_SCALE, clamp=True),
+      audio_bitrate=self.audio_bitrate.get() or DFLT_AUDIO_BITRATE,
+      custom_preset=self.custom_preset.get() or DFLT_CUSTOM_PRESET,
+      tune_enabled=bool(self.tune_enabled.get()),
+      custom_tune=self.custom_tune.get() or DFLT_CUSTOM_TUNE,
+      preserve_timestamps=bool(self.preserve_timestamps.get()),
+      fixed_height_enabled=bool(self.fixed_height_enabled.get()),
+      fixed_height_val=fixed_height_val,
+      fps_enabled=bool(self.fps_enabled.get()),
+      fps_val=parse(self.fps_val, int, DFLT_FPS_VAL, MIN_FPS, MAX_FPS),
+      adjust_fps_enabled=bool(self.adjust_fps_enabled.get()),
+    )
 
 
   #############################################################################
