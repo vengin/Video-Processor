@@ -1394,6 +1394,12 @@ class VideoProcessor:
 
       resolved_dst_dir = self.resolve_path(self.dst_dir.get().strip())
       out_path = self.handle_overwrite(os.path.join(resolved_dst_dir, relative_path), relative_path)
+      if out_path is None:  # Skip: the output appeared after the scan
+        progress_bar.set_display_text(relative_path)
+        progress_bar.set_progress(100)
+        with self.processed_files_lock:
+          self.skipped_files += 1
+        return
       # Last line of defence: never let ffmpeg overwrite its own input (checked before dst_file_path
       # is set, so the error handler below never removes the source as an "incomplete output")
       if out_path and self.real_path_key(out_path) == self.real_path_key(src_file_path):
