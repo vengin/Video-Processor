@@ -1157,7 +1157,8 @@ class VideoProcessor:
 
   #############################################################################
   def monitor_progress(self, process, progress_bar, dst_time, relative_path):
-    """Monitors FFMPEG progress by reading stdout and updates the progress bar."""
+    """Monitors FFMPEG progress by reading stdout and updates the progress bar.
+    Returns (ffmpeg exit code, last stderr message); the exit code is None if not known."""
     q = queue.Queue()
 
     def read_stdout(p, q):
@@ -1193,6 +1194,7 @@ class VideoProcessor:
     stderr_done = False
     accumulated_idle = 0.0   # total idle seconds, immune to sleep spikes
     last_tick_time = time.time()
+    last_err_msg = ""  # Last stderr line (reported if ffmpeg fails)
 
     try:
       while True:
@@ -1213,6 +1215,7 @@ class VideoProcessor:
           if stream == 'stderr':
             err_msg = line.strip()
             if err_msg:
+              last_err_msg = err_msg
               logging.error(f"FFMPEG StdErr [{relative_path}]: {err_msg}")
             continue
 
@@ -1270,12 +1273,19 @@ class VideoProcessor:
       # Check if the process was cancelled
       if not progress_bar.cancelled.get():
         progress_bar.set_progress(100)
-        with self.processed_files_lock:
-          self.processed_files += 1
       self.master.update_idletasks()
+      # stdout/stderr EOF does not mean ffmpeg has exited: wait for its exit code
+      return_code = None
+      while True:
+        try:
+          return_code = process.wait(timeout=GUI_TIMEOUT)
+          break
+        except subprocess.TimeoutExpired:
+          if self._shutdown_event.is_set():
+            break  # Do not block shutdown (kill_active_processes() ends it)
       stdout_thread.join()
       stderr_thread.join()
-    return
+    return return_code, last_err_msg
 
 
   #############################################################################
@@ -1406,18 +1416,22 @@ class VideoProcessor:
         self.progress_bar_to_pid[progress_bar] = process.pid
 
       # Monitor and update each audio file processing progress
-      self.monitor_progress(process, progress_bar, dst_time, relative_path)
+      return_code, last_err_msg = self.monitor_progress(process, progress_bar, dst_time, relative_path)
 
       if not progress_bar.cancelled.get():
+        # Success is decided by ffmpeg's exit code (a failed run may leave a partial output)
+        if return_code != 0:
+          raise RuntimeError(f"ffmpeg exited with code {return_code}" + (f": {last_err_msg}" if last_err_msg else ""))
         if os.path.isfile(dst_file_path) and os.path.getsize(dst_file_path) > 0:
           self.status_update_queue.put({"append_to": f"Processing: {relative_path}", "message": " | Done"})
+          with self.processed_files_lock:
+            self.processed_files += 1
         else:
           raise ValueError(f"Output file is empty or missing: {dst_file_path}")
 
       # Preserve modification time if enabled and process finished successfully
       if self.preserve_timestamps.get() and not progress_bar.cancelled.get():
-        exit_code = process.wait()  # Ensure process is fully reaped before checking exit code
-        if exit_code == 0:
+        if return_code == 0:
           try:
             original_mtime = os.stat(src_file_path).st_mtime
           # Use current access time of the destination file
