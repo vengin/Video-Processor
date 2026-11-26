@@ -821,6 +821,18 @@ class VideoProcessor:
 
 
   #############################################################################
+  def build_atempo_filter(self, tempo):
+    """Builds an atempo filter chain; each atempo factor must be within [0.5, 2.0]."""
+    # E.g. 0.3 -> "atempo=0.5,atempo=0.6" (product of the factors equals the tempo)
+    factors = []
+    while tempo < 0.5:
+      factors.append(0.5)
+      tempo /= 0.5
+    factors.append(tempo)
+    return ",".join(f"atempo={f:.10g}" for f in factors)  # .10g: no float noise
+
+
+  #############################################################################
   def generate_ffmpeg_command(self, src_file_path, dst_file_path, relative_path=None, rescaled_subs=None, rescaled_subs_infos=None):
     """Generates FFMPEG command for compression with optional tempo and rescaled subtitles."""
     # Convert paths to string and handle potential encoding issues
@@ -1081,11 +1093,11 @@ class VideoProcessor:
       if af_idx is not None:
         # Prepend atempo to the existing audio filter chain
         existing_af = ffmpeg_command[af_idx + 1]
-        ffmpeg_command[af_idx + 1] = f"atempo={tempo_val},{existing_af}"
+        ffmpeg_command[af_idx + 1] = f"{self.build_atempo_filter(tempo_val)},{existing_af}"
       else:
         # No existing audio filter -- insert a new one before the output file
         out_idx = ffmpeg_command.index(dst_file_path)
-        ffmpeg_command[out_idx:out_idx] = ["-filter:a", f"atempo={tempo_val}"]
+        ffmpeg_command[out_idx:out_idx] = ["-filter:a", self.build_atempo_filter(tempo_val)]
 
       # Insert metadata related output flags before -o flag
       out_idx = ffmpeg_command.index(dst_file_path)
