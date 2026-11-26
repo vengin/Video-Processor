@@ -478,7 +478,8 @@ class VideoProcessor:
   #############################################################################
   def save_config(self):
     """Saves application configuration to video_processor_config.ini."""
-    if self.validate_tempo():
+    # An invalid tempo is silently saved as the default (no dialog while the app is closing)
+    if self.validate_tempo(show_error=False):
       self.config['DEFAULT']['tempo'] = str(self.tempo.get())
     else:
       self.config['DEFAULT']['tempo'] = str(DFLT_TEMPO)
@@ -1620,7 +1621,10 @@ class VideoProcessor:
     """Handles window closing event, saving configuration."""
     logging.info("Starting application shutdown sequence...")
     self._shutdown_event.set() # True
-    self.save_config()
+    try:
+      self.save_config()
+    except Exception as e:  # A failed save must never keep the window from closing
+      logging.exception(f"Error saving config: {e}")
 
     # Kill all FFMPEG processes first
     self.kill_active_processes()
@@ -1875,17 +1879,19 @@ class VideoProcessor:
 
 
   #############################################################################
-  def validate_tempo(self):
-    """Validates the tempo value."""
+  def validate_tempo(self, show_error=True):
+    """Validates the tempo value; shows an error dialog for an invalid value if show_error is set."""
     try:
       tempo = float(self.tempo.get())
-      if tempo <= MIN_TEMPO or tempo > MAX_TEMPO:
-        messagebox.showerror("Invalid Tempo", f"Tempo must be greater than {MIN_TEMPO} and less than or equal to {MAX_TEMPO}.")
-        return False
-      return True
-    except ValueError:
-      messagebox.showerror("Invalid Tempo", "Please enter a valid number for tempo.")
-      return False
+    except (tk.TclError, ValueError):  # DoubleVar.get() raises TclError for non-numeric/empty text
+      msg = "Please enter a valid number for tempo."
+    else:
+      if MIN_TEMPO < tempo <= MAX_TEMPO:
+        return True
+      msg = f"Tempo must be greater than {MIN_TEMPO} and less than or equal to {MAX_TEMPO}."
+    if show_error:
+      messagebox.showerror("Invalid Tempo", msg)
+    return False
 
 
   #############################################################################
