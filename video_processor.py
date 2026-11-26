@@ -28,6 +28,7 @@ DFLT_N_THREADS_MAX = 16
 DFLT_CONFIG_FILE = os.path.join(SCRIPT_DIR, "video_processor_config.ini")
 DFLT_LOG_FILE = os.path.join(SCRIPT_DIR, "video_processor.log")
 VID_EXT = ('.mp4', '.mkv', '.avi', '.webm', '.flv', '.wmv', ".ts")
+TMP_TAG = '.part'  # ffmpeg writes '<name>.part<ext>' (keeps the container extension); renamed on success
 OVERWRITE_OPTIONS = ("Skip existing files", "Overwrite existing files", "Rename existing files")
 DFLT_OVERWRITE_OPTION = "Skip existing files"  # Skip by default
 PRESETS = ("Preset1: Slow", "Preset2: Fast", "Preset3: Custom")
@@ -1368,6 +1369,7 @@ class VideoProcessor:
 
     process = None  # Define process outside try block
     dst_file_path = None
+    tmp_dst_path = None  # Temporary ffmpeg output: renamed to dst_file_path only on success
     tmp_dir = None
     try:
       # if dst_file_path is None:  # Skip file
@@ -1395,6 +1397,8 @@ class VideoProcessor:
       if out_path and self.real_path_key(out_path) == self.real_path_key(src_file_path):
         raise ValueError("output file would overwrite the source file")
       dst_file_path = out_path
+      base, ext = os.path.splitext(dst_file_path)
+      tmp_dst_path = base + TMP_TAG + ext
       os.makedirs(os.path.dirname(dst_file_path), exist_ok=True)
 
 
@@ -1438,7 +1442,7 @@ class VideoProcessor:
                 rescaled_infos.append(s)
 
       # Generate ffmpeg command for video compression
-      ffmpeg_command = self.generate_ffmpeg_command(src_file_path, dst_file_path, relative_path,
+      ffmpeg_command = self.generate_ffmpeg_command(src_file_path, tmp_dst_path, relative_path,
                                                      rescaled_subs=rescaled_subs,
                                                      rescaled_subs_infos=rescaled_infos if rescaled_subs else None)
       # Start FFMPEG process in binary mode for each file (n_threads)
@@ -1464,12 +1468,22 @@ class VideoProcessor:
         # Success is decided by ffmpeg's exit code (a failed run may leave a partial output)
         if return_code != 0:
           raise RuntimeError(f"ffmpeg exited with code {return_code}" + (f": {last_err_msg}" if last_err_msg else ""))
-        if os.path.isfile(dst_file_path) and os.path.getsize(dst_file_path) > 0:
+        if os.path.isfile(tmp_dst_path) and os.path.getsize(tmp_dst_path) > 0:
+          os.replace(tmp_dst_path, dst_file_path)  # Only complete outputs get the final name
           self.status_update_queue.put({"append_to": f"Processing: {relative_path}", "message": " | Done"})
           with self.processed_files_lock:
             self.processed_files += 1
         else:
-          raise ValueError(f"Output file is empty or missing: {dst_file_path}")
+          raise ValueError(f"Output file is empty or missing: {tmp_dst_path}")
+      elif os.path.exists(tmp_dst_path):
+        # Cancelled by the user: keep the partial output as '<name>_cancelled<ext>'
+        base, ext = os.path.splitext(dst_file_path)
+        new_path = f"{base}_cancelled{ext}"
+        try:
+          os.replace(tmp_dst_path, new_path)
+          logging.info(f"Renamed partial file to {new_path}")
+        except OSError as e:
+          logging.error(f"Failed to rename partial file {tmp_dst_path}: {e}")
 
       # Preserve modification time if enabled and process finished successfully
       if self.preserve_timestamps.get() and not progress_bar.cancelled.get():
@@ -1507,15 +1521,15 @@ class VideoProcessor:
         except subprocess.TimeoutExpired:
           pass
 
-      # Auto-remove the invalid/incomplete output file
+      # Auto-remove the invalid/incomplete (temporary) output file; an existing output is kept
       try:
-        if dst_file_path and os.path.exists(dst_file_path):
-          os.remove(dst_file_path)
-          rm_msg = f"Removed incomplete file: {dst_file_path}"
+        if tmp_dst_path and os.path.exists(tmp_dst_path):
+          os.remove(tmp_dst_path)
+          rm_msg = f"Removed incomplete file: {tmp_dst_path}"
           logging.info(rm_msg)
           self.status_update_queue.put(rm_msg)
       except Exception as rm_e:
-        logging.warning(f"Failed to remove incomplete file {dst_file_path}: {rm_e}")
+        logging.warning(f"Failed to remove incomplete file {tmp_dst_path}: {rm_e}")
 
       raise
     finally:
@@ -2102,17 +2116,7 @@ class VideoProcessor:
           logging.info(msg)
           self.status_update_queue.put(msg)
 
-          # Rename the partially processed file
-          if progress_bar.relative_path:
-            dst_file_path = os.path.join(self.resolve_path(self.dst_dir.get().strip()), progress_bar.relative_path)
-            if os.path.exists(dst_file_path):
-              base, ext = os.path.splitext(dst_file_path)
-              new_path = f"{base}_cancelled{ext}"
-              try:
-                os.rename(dst_file_path, new_path)
-                logging.info(f"Renamed partial file to {new_path}")
-              except OSError as e:
-                logging.error(f"Failed to rename partial file {dst_file_path}: {e}")
+          # The worker renames this file's partial output to '<name>_cancelled<ext>'
 
           # Remove the process from active tracking
           if pid in self.active_processes:
