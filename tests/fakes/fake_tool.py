@@ -46,6 +46,7 @@ DEFAULT_SPEC = {
 # ffmpeg options that do NOT take a value. Every other "-xxx" option consumes the next argument.
 FLAGS_WITHOUT_VALUE = {
     "-vn", "-sn", "-dn", "-an", "-y", "-n", "-hide_banner", "-stats", "-nostats", "-nostdin",
+    "-show_streams", "-show_format",
 }
 
 
