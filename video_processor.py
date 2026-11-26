@@ -66,6 +66,7 @@ GUI_TIMEOUT = 0.3 # in seconds
 GUI_PUMP_INTERVAL = 50 # in ms; how often the main thread drains the GUI event queue
 UPDATE_STATUS_TIMEOUT = 1 # in seconds
 THREAD_PROGRESS_TIMEOUT = 300  # seconds (0 to disable)
+SHUTDOWN_TIMEOUT = 5.0 # in seconds; total time on_closing() waits for workers to finish their cleanup
 
 # Immutable snapshot of the processing settings, taken when a run starts (plain, validated values)
 ProcessingSettings = namedtuple("ProcessingSettings", (
@@ -1435,6 +1436,8 @@ class VideoProcessor:
       ffmpeg_command = self.generate_ffmpeg_command(src_file_path, tmp_dst_path, relative_path,
                                                      rescaled_subs=rescaled_subs,
                                                      rescaled_subs_infos=rescaled_infos if rescaled_subs else None)
+      if self._shutdown_event.is_set():
+        return  # Never start ffmpeg while closing
       # Start FFMPEG process in binary mode for each file (n_threads)
       process = subprocess.Popen(
         ffmpeg_command,
@@ -1446,10 +1449,13 @@ class VideoProcessor:
         # Note: This requires universal_newlines=False, which is the default.
         # stderr=subprocess.DEVNULL
       )
-      # Add process to active processes list
+      # Add process to active processes list; on_closing() may already have killed the others
       with self.processes_lock:
-        self.active_processes[process.pid] = process
-        self.progress_bar_to_pid[progress_bar] = process.pid
+        if self._shutdown_event.is_set():
+          process.kill()  # kill_active_processes() already ran (or runs after this): end it now
+        else:
+          self.active_processes[process.pid] = process
+          self.progress_bar_to_pid[progress_bar] = process.pid
 
       # Monitor and update each audio file processing progress
       return_code, last_err_msg = self.monitor_progress(process, progress_bar, dst_time, relative_path)
@@ -1718,9 +1724,11 @@ class VideoProcessor:
     for _ in range(len(self.threads)):
       self.queue.put((None, None))
 
-    # Wait for threads with shorter timeout
+    # Wait (bounded in total) for workers to finish their cleanup (temporary outputs);
+    # workers never touch Tk, so the widgets can be destroyed afterwards
+    deadline = time.monotonic() + SHUTDOWN_TIMEOUT
     for thread in self.threads:
-      thread.join(timeout=0.01)
+      thread.join(timeout=max(0, deadline - time.monotonic()))
       if thread.is_alive():
         logging.warning(f"Worker thread {thread.name} failed to stop gracefully")
 
