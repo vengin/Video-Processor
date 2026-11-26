@@ -173,14 +173,14 @@ def test_output_equal_to_input_is_never_converted(make_app, monkeypatch):
   env = make_app({"n_threads": 1, "overwrite_option": "Overwrite existing files"})
   a = env.video("a.mp4")
   env.video("b.mp4")
-  original = env.app.handle_overwrite
+  original = env.app.resolve_dst_path
 
-  def handle_overwrite(dst_file_path, relative_path, *args):
+  def resolve_dst_path(dst_file_path, relative_path, *args):
     if relative_path == "a.mp4":
-      return str(a)  # output path resolves to the input file
+      return str(a), "Overwriting: a.mp4"  # output path resolves to the input file
     return original(dst_file_path, relative_path, *args)
 
-  monkeypatch.setattr(env.app, "handle_overwrite", handle_overwrite)
+  monkeypatch.setattr(env.app, "resolve_dst_path", resolve_dst_path)
   before = a.read_bytes()
 
   env.run()

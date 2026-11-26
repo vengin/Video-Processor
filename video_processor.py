@@ -814,40 +814,24 @@ class VideoProcessor:
 
 
   #############################################################################
-  def handle_overwrite(self, dst_file_path, relative_path):
-    """Handles overwrite logic based on user selection."""
-    msg = ""
-    overwrite_option = self.overwrite_options.get()
-    dst_relative_path_base, ext = os.path.splitext(relative_path)
-    dst_relative_path = dst_relative_path_base + ext
-    resolved_dst_dir = self.resolve_path(self.dst_dir.get().strip())
-    dst_file_path = os.path.join(resolved_dst_dir, dst_relative_path)
-    if os.path.exists(dst_file_path):
-      if overwrite_option == "Overwrite existing files":  # Overwrite existing
-        msg = f"Overwriting: {relative_path}"
-        self.status_update_queue.put(msg)  # Use queue for status updates
-        logging.debug(msg)
-        return dst_file_path
-      elif overwrite_option == "Rename existing files":  # Rename instead of overwriting
-        base, ext = os.path.splitext(relative_path)
-        i = 1
-        while os.path.exists(os.path.join(resolved_dst_dir, f"{base}({i}){ext}")):
-          i += 1
-        dst_file_path = os.path.join(resolved_dst_dir, f"{base}({i}){ext}")
-        msg = f"Renaming: {relative_path} to {os.path.basename(dst_file_path)}"
-        self.status_update_queue.put(msg)  # Use queue for status updates
-        logging.debug(msg)
-        return dst_file_path
-      elif overwrite_option == "Skip existing files":  # Skip processing
-        msg = f"Skipping: {relative_path}"
-        self.status_update_queue.put(msg)  # Use queue for status updates
-        logging.debug(msg)
-        return None  # Skip processing this file
-    else:  # Normal output (no overwrite)
-      msg = f"Processing: {relative_path}"
-      self.status_update_queue.put(msg)  # Use queue for status updates
-      logging.debug(msg)
-      return dst_file_path
+  def resolve_dst_path(self, dst_file_path, relative_path, overwrite_option, claimed):
+    """Resolves the output path of a source at scan time (single-threaded, in scan order).
+    claimed holds real_path_key() of the outputs already chosen in this run.
+    Returns (dst_file_path, msg); dst_file_path is None if the file is skipped."""
+    if not os.path.exists(dst_file_path) and self.real_path_key(dst_file_path) not in claimed:
+      return dst_file_path, f"Processing: {relative_path}"  # Normal output (no overwrite)
+    if overwrite_option == "Overwrite existing files":  # Overwrite existing
+      return dst_file_path, f"Overwriting: {relative_path}"
+    if overwrite_option == "Rename existing files":  # Rename instead of overwriting
+      # Next name free both on disk and among the outputs chosen in this run (no two files
+      # ever write the same output, e.g. 'a.mp4' -> 'a(1).mp4' while 'a(1).mp4' is a source too)
+      base, ext = os.path.splitext(dst_file_path)
+      i = 1
+      while os.path.exists(f"{base}({i}){ext}") or self.real_path_key(f"{base}({i}){ext}") in claimed:
+        i += 1
+      dst_file_path = f"{base}({i}){ext}"
+      return dst_file_path, f"Renaming: {relative_path} to {os.path.basename(dst_file_path)}"
+    return None, f"Skipping: {relative_path}"  # "Skip existing files"
 
 
   #############################################################################
@@ -1392,14 +1376,20 @@ class VideoProcessor:
         progress_bar.set_progress(100)
         return  # Do not process, if the file should be skipped
 
-      resolved_dst_dir = self.resolve_path(self.dst_dir.get().strip())
-      out_path = self.handle_overwrite(os.path.join(resolved_dst_dir, relative_path), relative_path)
-      if out_path is None:  # Skip: the output appeared after the scan
+      # Destination was resolved at scan time (no destination decisions in worker threads)
+      out_path = self.file_info[relative_path]["dst"]
+      if not self.file_info[relative_path]["replace_existing"] and os.path.exists(out_path):
+        # Skip: the output appeared after the scan
+        msg = f"Skipping: {relative_path}"
+        self.status_update_queue.put(msg)
+        logging.debug(msg)
         progress_bar.set_display_text(relative_path)
         progress_bar.set_progress(100)
         with self.processed_files_lock:
           self.skipped_files += 1
         return
+      self.status_update_queue.put(self.file_info[relative_path]["msg"])
+      logging.debug(self.file_info[relative_path]["msg"])
       # Last line of defence: never let ffmpeg overwrite its own input (checked before dst_file_path
       # is set, so the error handler below never removes the source as an "incomplete output")
       if out_path and self.real_path_key(out_path) == self.real_path_key(src_file_path):
@@ -1574,10 +1564,14 @@ class VideoProcessor:
     resolved_dst_dir = self.resolve_path(self.dst_dir.get().strip())
     dst_dir_key = self.real_path_key(resolved_dst_dir)
 
+    overwrite_option = self.overwrite_options.get()
+    claimed = set()  # real_path_key() of the outputs chosen in this run
+
     for root, dirs, files in os.walk(resolved_src_dir):
+      dirs.sort()  # Deterministic scan order (output names are chosen in this order)
       # Destination inside the source tree: do not pick up its outputs as inputs
       dirs[:] = [d for d in dirs if self.real_path_key(os.path.join(root, d)) != dst_dir_key]
-      for file in files:
+      for file in sorted(files):
         if file.lower().endswith(VID_EXT):
           full_path = os.path.join(root, file)
           relative_path = os.path.relpath(full_path, resolved_src_dir)
@@ -1586,21 +1580,22 @@ class VideoProcessor:
           file_stat = os.stat(full_path)
           self.total_src_sz += file_stat.st_size
 
-          # Skip existing files
-          overwrite_option = self.overwrite_options.get()
-          dst_relative_path_base, ext = os.path.splitext(relative_path)
-          dst_file_path = os.path.join(resolved_dst_dir, dst_relative_path_base + ext)
-          if os.path.exists(dst_file_path) and overwrite_option == "Skip existing files":
+          # Resolve the output path now, so two files never write the same output
+          dst_file_path, dst_msg = self.resolve_dst_path(
+            os.path.join(resolved_dst_dir, relative_path), relative_path, overwrite_option, claimed)
+          if dst_file_path is None:  # Skip existing files
             with self.processed_files_lock:
               self.skipped_files += 1
             self.file_info[relative_path] = {"duration": 0, "skipped": True}
             self.total_src_sz -= file_stat.st_size  # Exclude skipped file size from total
           else:
+            claimed.add(self.real_path_key(dst_file_path))
             # Get media file metadata and calculate size
             duration, height, src_fps, success = self.get_metadata_info(self.ffmpeg_path.get(), full_path)
             if success:
               duration_tempo = duration/self.tempo.get()
-              self.file_info[relative_path] = {"duration": duration_tempo, "height": height, "src_fps": src_fps, "skipped": False}
+              self.file_info[relative_path] = {"duration": duration_tempo, "height": height, "src_fps": src_fps, "skipped": False,
+                "dst": dst_file_path, "msg": dst_msg, "replace_existing": overwrite_option == "Overwrite existing files"}
               # logging.debug(f"{relative_path}: dst_est_sz_kbt={dst_est_sz_kbt}")
               dst_seconds = int(duration_tempo)
               self.total_dst_seconds += dst_seconds
@@ -2169,7 +2164,7 @@ class VideoProcessor:
         if not filename:
           # No file loaded yet; nothing to pause/resume in status
           return
-        # Use relative_path for status text search (matches what handle_overwrite wrote)
+        # Use relative_path for status text search (matches the "Processing: ..." status line)
         # Fall back to filename_var if relative_path not set
         status_key = progress_bar.relative_path or filename
         if progress_bar.paused.get():
