@@ -117,6 +117,8 @@ IMAGE_SUB_CODECS = {
   "dvb_subtitle",
   "dvb_teletext",
 }
+# Containers that take copied image subtitles (the others drop them; see process_file)
+IMAGE_SUB_CONTAINERS = (".mkv",)
 
 
 #############################################################################
@@ -911,7 +913,8 @@ class VideoProcessor:
 
 
   #############################################################################
-  def generate_ffmpeg_command(self, src_file_path, dst_file_path, relative_path=None, rescaled_subs=None, rescaled_subs_infos=None):
+  def generate_ffmpeg_command(self, src_file_path, dst_file_path, relative_path=None, rescaled_subs=None, rescaled_subs_infos=None,
+                              image_subs=None):
     """Generates FFMPEG command for compression with optional tempo and rescaled subtitles."""
     # Convert paths to string and handle potential encoding issues
     src_file_path = str(src_file_path)
@@ -1063,9 +1066,11 @@ class VideoProcessor:
     if ext_lower == ".webm" and "libx264" in ffmpeg_command:
       use_vp9(ffmpeg_command)
 
-    if rescaled_subs:
+    if settings.tempo != 1.0:
+      # Only the retimed subtitles (never the source's unscaled ones, which would be out of sync)
       self._insert_rescaled_subtitles(ffmpeg_command, src_file_path, dst_file_path,
-                                      rescaled_subs, rescaled_subs_infos, ext_lower)
+                                      rescaled_subs or [], rescaled_subs_infos, ext_lower,
+                                      image_subs or [], settings.tempo)
 
     # FPS limiting (Preset3 only) - append fps filter into the existing -vf chain
     if preset_choice == "Preset3: Custom" and settings.fps_enabled:
@@ -1165,24 +1170,31 @@ class VideoProcessor:
 
   #############################################################################
   def _insert_rescaled_subtitles(self, ffmpeg_command, src_file_path, dst_file_path,
-                                rescaled_subs, rescaled_subs_infos, ext_lower):
-    """Insert rescaled subtitle inputs and metadata into any preset's ffmpeg command."""
+                                rescaled_subs, rescaled_subs_infos, ext_lower, image_subs=(), tempo=1.0):
+    """Replaces the source subtitle mapping (0:s?) of any preset's ffmpeg command by the rescaled
+    subtitle files (inputs 1..n) and the image subtitle streams in image_subs, copied from the source
+    read once more with timestamps scaled by 1/tempo (input n+1). Neither: no subtitles."""
     try:
       # Insert extra subtitle inputs right after the main input
       idx = ffmpeg_command.index(src_file_path) + 1
-      for sub in reversed(rescaled_subs):
-        ffmpeg_command.insert(idx, str(sub))
-        ffmpeg_command.insert(idx, "-i")
+      extra_inputs = []
+      for sub in rescaled_subs:
+        extra_inputs += ["-i", str(sub)]
+      if image_subs:
+        extra_inputs += ["-itsscale", f"{1 / tempo:.10g}", "-i", src_file_path]
+      ffmpeg_command[idx:idx] = extra_inputs
 
       # Find and replace the default subtitle mapping
       map_idx = ffmpeg_command.index("0:s?")
       ffmpeg_command.pop(map_idx)      # remove "0:s?"
       ffmpeg_command.pop(map_idx - 1)  # remove "-map"
 
-      insert_map_idx = map_idx - 1
-      for i in reversed(range(len(rescaled_subs))):
-        ffmpeg_command.insert(insert_map_idx, f"{i+1}:0")
-        ffmpeg_command.insert(insert_map_idx, "-map")
+      maps = []
+      for i in range(len(rescaled_subs)):
+        maps += ["-map", f"{i+1}:0"]
+      for s in image_subs:  # After the text subtitles (their metadata below uses indices 0..n-1)
+        maps += ["-map", f"{len(rescaled_subs) + 1}:s:{s['subtitle_index']}"]
+      ffmpeg_command[map_idx - 1:map_idx - 1] = maps
 
       # Determine codec based on container format
       c_s_idx = ffmpeg_command.index("-c:s")
@@ -1440,16 +1452,23 @@ class VideoProcessor:
       progress_bar.relative_path = relative_path
 
       rescaled_subs = []
+      rescaled_infos = []  # parallel to rescaled_subs: stream metadata for each rescaled file
+      image_subs = []  # Image subtitle streams kept by copying (rescaled timestamps)
+      dropped_subs = []  # Subtitle streams that cannot be kept with the tempo (reported)
       tempo_val = self.settings.tempo
       if tempo_val != 1.0:
         ffprobe_bin = os.path.join(os.path.dirname(self.settings.ffmpeg_path), "ffprobe.exe")
         streams = self.probe_subtitle_streams(src_file_path, ffprobe_bin)
         text_streams = [s for s in streams if s["codec"] not in IMAGE_SUB_CODECS]
+        image_streams = [s for s in streams if s["codec"] in IMAGE_SUB_CODECS]
+        if image_streams and os.path.splitext(dst_file_path)[1].lower() in IMAGE_SUB_CONTAINERS:
+          image_subs = image_streams  # Copied, timestamps rescaled by ffmpeg (-itsscale)
+        else:
+          dropped_subs += image_streams  # Not storable in this container (e.g. MP4, WebM)
 
         if text_streams:
           tmp_dir = tempfile.mkdtemp(prefix="subtitle_tempo_")
           scale = 1.0 / tempo_val
-          rescaled_infos = []  # parallel to rescaled_subs: stream metadata for each rescaled file
           for s in text_streams:
             sub_idx = s["subtitle_index"]
             codec = s["codec"]
@@ -1463,15 +1482,23 @@ class VideoProcessor:
               scaled_path = os.path.join(tmp_dir, f"sub_{sub_idx}_scaled.srt")
               ok = self.extract_subtitle(src_file_path, sub_idx, raw_path, self.settings.ffmpeg_path)
 
-            if ok:
-              if self.rescale_subtitle_file(raw_path, scaled_path, scale):
-                rescaled_subs.append(scaled_path)
-                rescaled_infos.append(s)
+            if ok and self.rescale_subtitle_file(raw_path, scaled_path, scale):
+              rescaled_subs.append(scaled_path)
+              rescaled_infos.append(s)
+            else:
+              dropped_subs.append(s)
+        if dropped_subs:
+          desc = ", ".join(f"#{s['subtitle_index']} {s['codec']}" + (f" ({s['language']})" if s['language'] != "und" else "")
+                           for s in dropped_subs)
+          msg = f"Note: {relative_path}: subtitles not kept (cannot be retimed for this output): {desc}"
+          logging.warning(msg)
+          self.post_status(msg)
 
       # Generate ffmpeg command for video compression
       ffmpeg_command = self.generate_ffmpeg_command(src_file_path, tmp_dst_path, relative_path,
                                                      rescaled_subs=rescaled_subs,
-                                                     rescaled_subs_infos=rescaled_infos if rescaled_subs else None)
+                                                     rescaled_subs_infos=rescaled_infos if rescaled_subs else None,
+                                                     image_subs=image_subs)
       if self._shutdown_event.is_set():
         return  # Never start ffmpeg while closing
       # Start FFMPEG process in binary mode for each file (n_threads)
