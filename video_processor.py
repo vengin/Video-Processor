@@ -1466,7 +1466,7 @@ class VideoProcessor:
         if os.path.isfile(tmp_dst_path) and os.path.getsize(tmp_dst_path) > 0:
           os.replace(tmp_dst_path, dst_file_path)  # Only complete outputs get the final name
           src_sz, dst_sz = os.path.getsize(src_file_path), os.path.getsize(dst_file_path)
-          self.post_status(" | Done", append_to=f"Processing: {relative_path}")
+          self.post_status(" | Done", append_to=self.status_line(relative_path))
           with self.processed_files_lock:
             self.processed_files += 1
             self.total_src_sz += src_sz
@@ -1503,7 +1503,7 @@ class VideoProcessor:
           del self.progress_bar_to_pid[progress_bar]
 
     except Exception as e:
-      self.post_status(" | Error", append_to=f"Processing: {relative_path}")
+      self.post_status(" | Error", append_to=self.status_line(relative_path))
       msg = f"Error processing {relative_path}: {e}"
       logging.exception(msg)
       self.post_status(msg)
@@ -2075,6 +2075,13 @@ class VideoProcessor:
 
 
   #############################################################################
+  def status_line(self, relative_path):
+    """Start of the file's status line, as posted by process_file() (the scan's message for it:
+    "Processing: ...", "Overwriting: ..." or "Renaming: ... to ..."): " | Done" etc. are appended to it."""
+    return (self.file_info.get(relative_path) or {}).get("msg") or f"Processing: {relative_path}"
+
+
+  #############################################################################
   def post_status(self, message, replace=False, append_to=None, remove=None):
     """Queues a status message (any thread); process_gui_queue() shows it (see update_status)."""
     self.gui_queue.put(("status", message, {"replace": replace, "append_to": append_to, "remove": remove}))
@@ -2242,22 +2249,21 @@ class VideoProcessor:
         if not filename:
           # No file loaded yet; nothing to pause/resume in status
           return
-        # Use relative_path for status text search (matches the "Processing: ..." status line)
-        # Fall back to filename_var if relative_path not set
-        status_key = progress_bar.relative_path or filename
+        # The file's status line ("Processing: ...", "Overwriting: ..." or "Renaming: ...")
+        status_key = self.status_line(progress_bar.relative_path or filename)
         if progress_bar.paused.get():
           p.resume()
           progress_bar.paused.set(False)
           logging.info(f"Resumed processing {filename}")
           paused_key = progress_bar.paused_filename or status_key
           progress_bar.paused_filename = None
-          self.update_status("", append_to=f"Processing: {paused_key}", remove=" | Paused")
+          self.update_status("", append_to=paused_key, remove=" | Paused")
         else:
           p.suspend()
           progress_bar.paused.set(True)
           progress_bar.paused_filename = status_key
           logging.info(f"Paused processing {filename}")
-          self.update_status(" | Paused", append_to=f"Processing: {status_key}")
+          self.update_status(" | Paused", append_to=status_key)
         progress_bar.draw_progress_bar()  # Redraw to reflect color change
       except psutil.NoSuchProcess:
         logging.warning(f"Process with PID {pid} not found for pause/resume.")
