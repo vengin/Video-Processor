@@ -63,6 +63,8 @@ MAX_VF_SCALE = 1.0
 MIN_TEMPO = 0.1
 MAX_TEMPO = 2.0
 GUI_TIMEOUT = 0.3 # in seconds
+MIN_WINDOW_WIDTH = 1200 # in pixels; the window can be resized down to this size (the Custom preset options stay visible)
+MIN_WINDOW_HEIGHT = 450
 GUI_PUMP_INTERVAL = 50 # in ms; how often the main thread drains the GUI event queue
 UPDATE_STATUS_TIMEOUT = 1 # in seconds
 THREAD_PROGRESS_TIMEOUT = 300  # seconds (0 to disable)
@@ -621,6 +623,10 @@ class VideoProcessor:
   #############################################################################
   def create_widgets(self):
     """Creates and arranges GUI elements."""
+    # Resizable layout: column 1 (fields, progress bars) takes the extra width, row 7 (status) the extra height
+    self.master.columnconfigure(1, weight=1)
+    self.master.rowconfigure(7, weight=1)
+    self.master.minsize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)  # Shrinking further would hide the controls
     # Tempo
     ttk.Label(self.master, text="Tempo:").grid(row=0, column=0, sticky=tk.W, padx=5)
     tempo_frame = ttk.Frame(self.master)
@@ -637,11 +643,11 @@ class VideoProcessor:
 
     # Source Directory Path
     ttk.Button(self.master, text="SrcDir", command=self.browse_src_dir).grid(row=1, column=0)
-    ttk.Entry(self.master, textvariable=self.src_dir, width=200).grid(row=1, column=1, sticky=tk.W)
+    ttk.Entry(self.master, textvariable=self.src_dir, width=200).grid(row=1, column=1, sticky=tk.EW, padx=(0, 5))
 
     # Destination Directory Path
     ttk.Button(self.master, text="DstDir", command=self.browse_dst_dir).grid(row=2, column=0)
-    ttk.Entry(self.master, textvariable=self.dst_dir, width=200).grid(row=2, column=1, sticky=tk.W)
+    ttk.Entry(self.master, textvariable=self.dst_dir, width=200).grid(row=2, column=1, sticky=tk.EW, padx=(0, 5))
 
     # Number of threads 1-DFLT_N_THREADS_MAX
     ttk.Label(self.master, text="Number of threads:").grid(row=3, column=0, sticky=tk.W, padx=5)
@@ -1917,7 +1923,7 @@ class VideoProcessor:
 
       # Create progress bar
       progress_bar = CustomProgressBar(self.master, width=1202, height=20)
-      progress_bar.grid(row=9 + i, column=1)
+      progress_bar.grid(row=9 + i, column=1, sticky=tk.EW, padx=(0, 5))  # Redrawn on resize
       progress_bar.bind("<Button-3>", lambda event, pb=progress_bar: self.toggle_pause(pb))
       progress_bar.bind("<Double-1>", lambda event, pb=progress_bar: self.confirm_and_kill_process(pb))
       self.progress_bars.append(progress_bar)
@@ -1926,7 +1932,7 @@ class VideoProcessor:
     if getattr(self, 'total_progress', None) is None:
       ttk.Label(self.master, text="Overall progress:").grid(row=8, column=0, sticky=tk.W, padx=5)
       self.total_progress = CustomProgressBar(self.master, use_bold_font=True, width=1202, height=25)
-      self.total_progress.grid(row=8, column=1, pady=10)  # Place it above progress bars for processed files
+      self.total_progress.grid(row=8, column=1, pady=10, sticky=tk.EW, padx=(0, 5))  # Place it above progress bars for processed files
     self.total_progress.set_progress(0)
     self.total_progress.set_display_text("0%  0/0")
 
