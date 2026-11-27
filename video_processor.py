@@ -804,7 +804,7 @@ class VideoProcessor:
       ffprobe_path = os.path.join(os.path.dirname(ffmpeg_path), "ffprobe.exe")
       if not os.path.exists(ffprobe_path):
         logging.error(f"FFPROBE not found at: {ffprobe_path}")
-        return None, None, False
+        return None, None, None, False  # Same 4 values as every other return
 
       ffprobe_cmd = [
         ffprobe_path, '-v', 'error',
