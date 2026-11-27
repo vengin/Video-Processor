@@ -16,6 +16,8 @@ import psutil
 import tempfile
 import shutil
 import re
+import collections
+import math
 from collections import namedtuple
 
 # Default values for the application
@@ -43,6 +45,7 @@ DFLT_CUSTOM_PRESET = "fast"
 DFLT_TUNE_ENABLED = False
 DFLT_CUSTOM_TUNE = "film"
 DFLT_PRESERVE_TIMESTAMPS = True
+DFLT_SHOW_REMAINING_TIME = True
 
 # Fixed Output Height
 DFLT_FIXED_HEIGHT_ENABLED = False
@@ -69,12 +72,18 @@ GUI_PUMP_INTERVAL = 50 # in ms; how often the main thread drains the GUI event q
 UPDATE_STATUS_TIMEOUT = 1 # in seconds
 THREAD_PROGRESS_TIMEOUT = 300  # seconds (0 to disable)
 SHUTDOWN_TIMEOUT = 5.0 # in seconds; total time on_closing() waits for workers to finish their cleanup
+RATE_WINDOW = 10.0 # in seconds; remaining times are estimated from the processing rate over this recent window
+RATE_MIN_SPAN = 3.0 # in seconds; no remaining time is shown before the rate was measured over this long
+SPEED_MIN_SPAN = 5.0 # in seconds; a speed for n parallel files is learned only after measuring it this long
+ETA_TOLERANCE = 2.0 # in seconds (or ETA_TOLERANCE_PCT of the estimate, if larger); smaller estimate changes do not
+ETA_TOLERANCE_PCT = 0.05 # interrupt the steady 1 s/s countdown of a shown remaining time
 
 # Immutable snapshot of the processing settings, taken when a run starts (plain, validated values)
 ProcessingSettings = namedtuple("ProcessingSettings", (
   "ffmpeg_path", "tempo", "src_dir", "dst_dir", "n_threads", "overwrite_option", "preset", "crf",
   "vf_scale", "audio_bitrate", "custom_preset", "tune_enabled", "custom_tune", "preserve_timestamps",
-  "fixed_height_enabled", "fixed_height_val", "fps_enabled", "fps_val", "adjust_fps_enabled"))
+  "fixed_height_enabled", "fixed_height_val", "fps_enabled", "fps_val", "adjust_fps_enabled",
+  "show_remaining_time"))
 
 # WebM holds only VP8/VP9/AV1 video: the H.264 presets encode .webm outputs with VP9 instead.
 # x264 preset -> libvpx-vp9 -cpu-used (with -deadline good: 0 best/slowest .. 5 fastest)
@@ -178,6 +187,108 @@ class Flag:
   def set(self, value):
     self._value = bool(value)
 
+def format_eta(seconds):
+  """Remaining time as 'M:SS' or 'H:MM:SS', e.g. 75 -> '1:15', 3725 -> '1:02:05'."""
+  seconds = max(0, int(round(seconds)))
+  hours, rest = divmod(seconds, 3600)
+  minutes, seconds = divmod(rest, 60)
+  return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+
+def time_left_text(seconds):
+  """Remaining (wall-clock) time for a progress bar, e.g. '1:15'; '' if unknown (None) or none left."""
+  if seconds is None or seconds <= 0:
+    return ""
+  return format_eta(seconds)
+
+
+class RateMeter:
+  """Recent rate of a growing amount (e.g. video seconds encoded per wall-clock second), measured
+  over the last `window` seconds. A recent rate follows speed changes (e.g. a file speeds up once
+  the other files finished), unlike an average since the file started."""
+  def __init__(self, window=RATE_WINDOW, min_span=None):
+    self.window = window
+    # A rate measured over a shorter time (e.g. ffmpeg start-up) is not used
+    self.min_span = RATE_MIN_SPAN if min_span is None else min_span
+    self.samples = collections.deque()  # (time, amount), oldest first
+
+  def add(self, t, amount):
+    self.samples.append((t, amount))
+    # Drop samples older than the window, but keep one at (or just beyond) the window start
+    while len(self.samples) > 2 and t - self.samples[1][0] >= self.window:
+      self.samples.popleft()
+
+  def rate(self):
+    """Amount per second over the window; 0 if not yet measurable."""
+    if len(self.samples) < 2:
+      return 0
+    (t0, a0), (t1, a1) = self.samples[0], self.samples[-1]
+    return (a1 - a0) / (t1 - t0) if t1 - t0 >= self.min_span and a1 > a0 else 0
+
+
+class SpeedModel:
+  """Speed of one ffmpeg (video seconds per second) depending on the number n of files encoded in
+  parallel. Files share the CPU: when files finish, the remaining ones get faster. The speed is
+  learned for every n seen in this run (recent rate, see RateMeter); for other n the total speed of
+  all files is assumed to stay the same, but one file gets at most sqrt(n) times faster than
+  measured with n files."""
+  def __init__(self):
+    self.speed_by_n = {}  # n -> learned speed of one file while n files run
+    self.n = None  # Number of files running while self.meter measures
+    self.meter = None  # Combined rate of all files, while n stays the same
+
+  def add(self, t, n, total_processed):
+    """Adds a sample: n files running, total_processed video seconds encoded so far (all files)."""
+    if n != self.n:
+      # ffmpeg reports progress in steps (about every 0.5 s): a short measurement would be too noisy
+      self.n, self.meter = n, RateMeter(min_span=SPEED_MIN_SPAN)
+    if n > 0:
+      self.meter.add(t, total_processed)
+      rate = self.meter.rate()
+      if rate > 0:
+        self.speed_by_n[n] = rate / n
+
+  def speed(self, n):
+    """Predicted speed of one file while n files run; None before anything was measured."""
+    if not self.speed_by_n:
+      return None
+    if n in self.speed_by_n:
+      return self.speed_by_n[n]
+    total = max(k * v for k, v in self.speed_by_n.items())
+    n_min = min(self.speed_by_n)
+    cap = max(self.speed_by_n[n_min] * math.sqrt(n_min), max(self.speed_by_n.values()))
+    return min(total / n, cap)
+
+
+def simulate_finish_times(running, pending, speed):
+  """Simulates the rest of a run.
+  running: {key: (remaining video seconds, speed factor of this file relative to the average file)}
+  pending: remaining video seconds of the files not started yet, in processing order; each starts
+           when a running file finishes
+  speed:   speed(n) -> video seconds per second of an average file while n files run
+  Returns ({key: seconds until it finishes}, seconds until the whole run finishes)."""
+  active = {key: [remaining, factor] for key, (remaining, factor) in running.items()}
+  queued = collections.deque(pending)
+  finish = {}
+  t = 0.0
+  n_started = 0
+  while active:
+    v = speed(len(active))
+    dt = min(remaining / (factor * v) for remaining, factor in active.values())
+    t += dt
+    for key in list(active):
+      remaining = active[key][0] - active[key][1] * v * dt
+      if remaining > 1e-6:
+        active[key][0] = remaining
+        continue
+      del active[key]
+      if key in running:
+        finish[key] = t
+      if queued:  # The worker takes the next file
+        active[("pending", n_started)] = [queued.popleft(), 1.0]
+        n_started += 1
+  return finish, t
+
 
 #############################################################################
 class CustomProgressBar(tk.Canvas):
@@ -193,9 +304,12 @@ class CustomProgressBar(tk.Canvas):
     self.cancelled = Flag(False)
     self.relative_path = None
     self.paused_filename = None  # Filename captured at pause time
+    self.info_var = tk.StringVar()  # Remaining time shown at the right edge (see set_info)
 
     # Set bald font based on parameter
     self.text_font = ('TkDefaultFont', 9, 'bold') if use_bold_font else ('TkDefaultFont', 9)
+    # Remaining time: fixed-width digits, so the changing numbers do not jitter
+    self.info_font = ('Consolas', 8)
 
     # Bind configure event to handle resizing
     self.bind("<Configure>", self.draw_progress_bar)
@@ -230,7 +344,7 @@ class CustomProgressBar(tk.Canvas):
         fill_color = "#FF9999"  # Red for cancelled
       self.create_rectangle(2, 2, fill_width + 2, height - 2, fill=fill_color)
 
-    # Draw centered text
+    # Draw centered text (the remaining time is drawn separately, so the filename never moves)
     self.create_text(
       width / 2, height / 2,
       text=self.filename_var.get(),
@@ -238,6 +352,17 @@ class CustomProgressBar(tk.Canvas):
       fill="black",
       font=self.text_font  # Bald font (optionally)
     )
+
+    # Draw the remaining time right-aligned inside the bar
+    if self.info_var.get():
+      self.create_text(
+        width - 8, height / 2,
+        text=self.info_var.get(),
+        anchor="e",
+        fill="#303030",
+        font=self.info_font,
+        tags=("info",)
+      )
 
 
   #############################################################################
@@ -249,8 +374,16 @@ class CustomProgressBar(tk.Canvas):
 
   #############################################################################
   def set_display_text(self, display_text):
-    """Sets the display text (filename) and redraws the bar."""
+    """Sets the display text (filename), clears the remaining time and redraws the bar."""
     self.filename_var.set(display_text)
+    self.info_var.set("")
+    self.draw_progress_bar()
+
+
+  #############################################################################
+  def set_info(self, info):
+    """Sets the remaining time shown at the right edge of the bar and redraws the bar."""
+    self.info_var.set(info)
     self.draw_progress_bar()
 
 
@@ -258,6 +391,7 @@ class CustomProgressBar(tk.Canvas):
   def prepare_new_file(self, display_text):
     """Prepares the progress bar for a new file (main thread; see reset_flags())."""
     self.filename_var.set(display_text)
+    self.info_var.set("")
     self.progress_var.set(0)
     self.draw_progress_bar()
 
@@ -473,6 +607,7 @@ class VideoProcessor:
     self.tune_enabled = tk.BooleanVar(value=DFLT_TUNE_ENABLED)
     self.custom_tune = tk.StringVar(value=DFLT_CUSTOM_TUNE)
     self.preserve_timestamps = tk.BooleanVar(value=DFLT_PRESERVE_TIMESTAMPS)
+    self.show_remaining_time_var = tk.BooleanVar(value=DFLT_SHOW_REMAINING_TIME)
     self.fixed_height_enabled = tk.BooleanVar(value=DFLT_FIXED_HEIGHT_ENABLED)
     self.fixed_height_val = tk.StringVar(value=str(DFLT_FIXED_HEIGHT_VAL))
     self.fps_enabled = tk.BooleanVar(value=DFLT_FPS_ENABLED)
@@ -498,7 +633,12 @@ class VideoProcessor:
     self.processed_files = 0
     self.processed_files_lock = threading.Lock()  # Lock for thread-safe access
     self.processed_seconds_arr = {}
-    self.processed_seconds_arr_lock = threading.Lock()  # Lock for thread-safe access
+    self.processed_seconds_arr_lock = threading.Lock()  # Lock for thread-safe access (also running/pending_files)
+    # Remaining times (see update_time_left): files being encoded and files not started yet
+    self.running_files = {}  # relative path -> {"bar", "dst_time", "processed", "rate"}
+    self.pending_files = {}  # relative path -> output duration (seconds), in processing order
+    self.speed_model = SpeedModel()
+    self.shown_time_left = {}  # key (relative path or "total") -> (shown remaining seconds, monotonic time)
     self.total_dst_seconds = 0  # Total size of all files
     self.total_dst_sz = 0  # Output size of successfully converted files (compression ratio)
     self.total_src_sz = 0  # Source size of successfully converted files (compression ratio)
@@ -609,6 +749,7 @@ class VideoProcessor:
     load('tune_enabled', self.tune_enabled, section.getboolean)
     load('custom_tune', self.custom_tune, section.get, lambda v: v in FFMPEG_TUNES)
     load('preserve_timestamps', self.preserve_timestamps, section.getboolean)
+    load('show_remaining_time', self.show_remaining_time_var, section.getboolean)
     load('fixed_height_enabled', self.fixed_height_enabled, section.getboolean)
     load('fixed_height_val', self.fixed_height_val, section.getint, lambda v: v >= 2, str)
     load('fps_enabled', self.fps_enabled, section.getboolean)
@@ -638,6 +779,7 @@ class VideoProcessor:
     self.config['DEFAULT']['tune_enabled'] = str(self.tune_enabled.get())
     self.config['DEFAULT']['custom_tune'] = self.custom_tune.get()
     self.config['DEFAULT']['preserve_timestamps'] = str(self.preserve_timestamps.get())
+    self.config['DEFAULT']['show_remaining_time'] = str(self.show_remaining_time_var.get()).lower()
     self.config['DEFAULT']['fixed_height_enabled'] = str(self.fixed_height_enabled.get())
     self.config['DEFAULT']['fixed_height_val'] = str(self.fixed_height_val.get())
     self.config['DEFAULT']['fps_enabled'] = str(self.fps_enabled.get())
@@ -701,6 +843,10 @@ class VideoProcessor:
 
     self.preserve_timestamps_cb = ttk.Checkbutton(file_opts_frame, text="Preserve Original Modification Time", variable=self.preserve_timestamps)
     self.preserve_timestamps_cb.pack(side=tk.LEFT, padx=(20, 0))
+
+    # Remaining time on the progress bars; off: not calculated at all. Fixed while processing (see start_processing)
+    self.show_remaining_time_cb = ttk.Checkbutton(file_opts_frame, text="Show remaining time", variable=self.show_remaining_time_var)
+    self.show_remaining_time_cb.pack(side=tk.LEFT, padx=(20, 0))
 
     # Preset choice
     ttk.Label(self.master, text="Encoding Preset:").grid(row=5, column=0, sticky=tk.W, padx=5)
@@ -1335,6 +1481,12 @@ class VideoProcessor:
     accumulated_idle = 0.0   # total idle seconds, immune to sleep spikes
     last_tick_time = time.time()
     last_err_msg = ""  # Last stderr line (reported if ffmpeg fails)
+    meter = None  # Recent rate of this file (relative speed in update_time_left); only if remaining time is shown
+    if self.settings.show_remaining_time:
+      meter = RateMeter()
+      meter.add(time.monotonic(), 0)  # Rate from the start until the window fills
+    with self.processed_seconds_arr_lock:
+      self.running_files[relative_path] = {"bar": progress_bar, "dst_time": dst_time, "processed": 0.0, "rate": 0.0}
 
     try:
       while True:
@@ -1371,9 +1523,12 @@ class VideoProcessor:
                   last_processed_us = processed_us
 
                 processed_seconds = processed_us / 1_000_000.0
+                if meter:
+                  meter.add(time.monotonic(), processed_seconds)
 
                 with self.processed_seconds_arr_lock:
                   self.processed_seconds_arr[relative_path] = processed_seconds
+                  self.running_files[relative_path].update(processed=processed_seconds, rate=meter.rate() if meter else 0.0)
 
                 progress = min(100, (processed_seconds / dst_time) * 100) if dst_time > 0 else 0
                 self.post_bar(progress_bar, progress=progress)
@@ -1412,6 +1567,9 @@ class VideoProcessor:
       # Check if the process was cancelled
       if not progress_bar.cancelled.get():
         self.post_bar(progress_bar, progress=100)
+      with self.processed_seconds_arr_lock:
+        self.running_files.pop(relative_path, None)  # Before the event below: no later remaining time
+      self.gui_queue.put(("info", progress_bar, ""))  # File finished: no remaining time
       # stdout/stderr EOF does not mean ffmpeg has exited: wait for its exit code
       return_code = None
       while True:
@@ -1456,6 +1614,7 @@ class VideoProcessor:
       try:
         self.total_progress.set_progress(total_progress_percentage)
         self.total_progress.set_display_text(total_progress_message)
+        self.update_time_left(run_finished=files_done >= self.total_files)
       except tk.TclError:
         logging.debug("GUI already closed, skipping progress update")
         return
@@ -1465,6 +1624,64 @@ class VideoProcessor:
         total_progress_message = f"100%  {files_done}/{self.total_files}"
         self.total_progress.set_progress(100)
         self.total_progress.set_display_text(total_progress_message)
+
+
+  #############################################################################
+  def steady_time_left(self, key, estimate, now):
+    """Remaining time to show for key: keeps counting down at 1 s/s while the new estimate is close
+    (ETA_TOLERANCE), so the shown time does not jitter; follows larger changes at once."""
+    previous = self.shown_time_left.get(key)
+    if estimate is None:
+      self.shown_time_left.pop(key, None)
+      return None
+    if previous is not None:
+      counted_down = max(0.0, previous[0] - (now - previous[1]))
+      if abs(estimate - counted_down) <= max(ETA_TOLERANCE, ETA_TOLERANCE_PCT * estimate):
+        estimate = counted_down
+    self.shown_time_left[key] = (estimate, now)
+    return estimate
+
+
+  #############################################################################
+  def update_time_left(self, run_finished):
+    """Main thread: shows the remaining time of every running file and of the whole run. All are
+    computed together from one simulation of the rest of the run (see simulate_finish_times), so
+    e.g. with one file left the overall time equals that file's time. Paused files show none (and
+    neither does the whole run while one is paused): when they continue is not known."""
+    if not self.settings.show_remaining_time:
+      return  # Switched off for this run: nothing calculated or shown
+    now = time.monotonic()
+    with self.processed_seconds_arr_lock:
+      running = {rel: dict(entry) for rel, entry in self.running_files.items()}
+      pending = list(self.pending_files.values())
+      total_processed = sum(self.processed_seconds_arr.values())
+    paused = {rel for rel, entry in running.items() if entry["bar"].paused.get()}
+    active = {rel: entry for rel, entry in running.items() if rel not in paused}
+    self.speed_model.add(now, len(active), total_processed)
+
+    finish, total = {}, None
+    if active and self.speed_model.speed(len(active)) and not run_finished:
+      rates = [entry["rate"] for entry in active.values() if entry["rate"] > 0]
+      mean_rate = sum(rates) / len(rates) if rates else 0
+      remaining = {rel: (max(0.0, entry["dst_time"] - entry["processed"]),
+                         entry["rate"] / mean_rate if entry["rate"] > 0 and mean_rate > 0 else 1.0)
+                   for rel, entry in active.items()}
+      finish, total = simulate_finish_times(remaining, pending, self.speed_model.speed)
+    if paused:
+      total = None
+
+    shown = {}
+    for rel, entry in running.items():
+      shown[rel] = self.steady_time_left(rel, finish.get(rel), now)
+      entry["bar"].set_info(time_left_text(shown[rel]))
+    for key in [key for key in self.shown_time_left if key != "total" and key not in running]:
+      del self.shown_time_left[key]  # Finished files
+    if pending or total is None:
+      total = self.steady_time_left("total", total, now)
+    else:  # The run ends with the last running file: show exactly the largest file time
+      total = max((t for t in shown.values() if t is not None), default=None)
+      self.shown_time_left["total"] = (total, now)
+    self.total_progress.set_info(time_left_text(total))
 
 
   #############################################################################
@@ -1482,6 +1699,8 @@ class VideoProcessor:
       if relative_path in self.processed_files_set:
         return  # Skip if already processed
       self.processed_files_set.add(relative_path)
+    with self.processed_seconds_arr_lock:
+      self.pending_files.pop(relative_path, None)  # No longer waiting (remaining times)
 
     process = None  # Define process outside try block
     dst_file_path = None
@@ -1739,6 +1958,9 @@ class VideoProcessor:
               # logging.debug(f"{relative_path}: dst_est_sz_kbt={dst_est_sz_kbt}")
               dst_seconds = int(duration_tempo)
               self.total_dst_seconds += dst_seconds
+              if settings.show_remaining_time:
+                with self.processed_seconds_arr_lock:
+                  self.pending_files[relative_path] = duration_tempo
               logging.debug(f"{relative_path}: dst_seconds={dst_seconds}")
             else:
               msg = f"Could not get media file metadata for {full_path}"
@@ -1933,6 +2155,10 @@ class VideoProcessor:
     self.processed_files_set.clear()
     with self.processed_seconds_arr_lock:
       self.processed_seconds_arr.clear()  # Per-run progress, drop previous run's seconds
+      self.running_files.clear()
+      self.pending_files.clear()
+    self.speed_model = SpeedModel()
+    self.shown_time_left = {}
     self.total_src_sz = 0
     self.total_dst_sz = 0
 
@@ -1950,6 +2176,7 @@ class VideoProcessor:
 
     # Disabled at once: the scan below may take a while
     self.run_button.config(state=tk.DISABLED)
+    self.show_remaining_time_cb.state(["disabled"])  # This run uses the snapshot value
     self.update_status("Scanning source files...")
 
     # Find, count and queue all video files in a background thread (ffprobe per file), so the
@@ -2061,6 +2288,7 @@ class VideoProcessor:
       fps_enabled=bool(self.fps_enabled.get()),
       fps_val=parse(self.fps_val, int, DFLT_FPS_VAL, MIN_FPS, MAX_FPS),
       adjust_fps_enabled=bool(self.adjust_fps_enabled.get()),
+      show_remaining_time=bool(self.show_remaining_time_var.get()),
     )
 
 
@@ -2152,6 +2380,7 @@ class VideoProcessor:
     self.update_status("\n" + msg)
     logging.info(msg)
     self.run_button.config(state=tk.NORMAL)
+    self.show_remaining_time_cb.state(["!disabled"])
 
     # 100%
     if hasattr(self, 'total_progress'):
@@ -2310,6 +2539,8 @@ class VideoProcessor:
           event[1].prepare_new_file(event[2])
         elif kind == "redraw":
           event[1].draw_progress_bar()
+        elif kind == "info":
+          event[1].set_info(event[2])
         elif kind == "file_done":
           file_done = True
         elif kind == "worker_done":
