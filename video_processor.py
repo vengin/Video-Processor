@@ -74,6 +74,40 @@ ProcessingSettings = namedtuple("ProcessingSettings", (
   "vf_scale", "audio_bitrate", "custom_preset", "tune_enabled", "custom_tune", "preserve_timestamps",
   "fixed_height_enabled", "fixed_height_val", "fps_enabled", "fps_val", "adjust_fps_enabled"))
 
+# WebM holds only VP8/VP9/AV1 video: the H.264 presets encode .webm outputs with VP9 instead.
+# x264 preset -> libvpx-vp9 -cpu-used (with -deadline good: 0 best/slowest .. 5 fastest)
+VP9_CPU_USED = {"ultrafast": 5, "superfast": 5, "veryfast": 5, "faster": 4, "fast": 4,
+                "medium": 3, "slow": 2, "slower": 1, "veryslow": 0, "placebo": 0}
+VP9_MAX_CRF = 63
+
+
+def x264_crf_to_vp9(crf):
+  """Roughly equal quality: x264 CRF 0..51 -> VP9 CRF 0..63 (e.g. 23 -> 31, 25 -> 33)."""
+  return min(VP9_MAX_CRF, round(float(crf) * 1.25) + 2)
+
+
+def use_vp9(ffmpeg_command):
+  """Turns an H.264 (libx264) command into a VP9 (libvpx-vp9) one, in place: same CRF quality
+  (rescaled), speed from the x264 preset; the x264-only -preset/-tune options are removed."""
+  def take(option):  # Removes "option value"; returns the value (None if absent)
+    if option not in ffmpeg_command:
+      return None
+    i = ffmpeg_command.index(option)
+    value = ffmpeg_command[i + 1]
+    del ffmpeg_command[i:i + 2]
+    return value
+
+  preset = take("-preset")
+  take("-tune")
+  i = ffmpeg_command.index("-c:v")
+  ffmpeg_command[i + 1] = "libvpx-vp9"
+  if "-crf" in ffmpeg_command:
+    j = ffmpeg_command.index("-crf")
+    ffmpeg_command[j + 1] = str(x264_crf_to_vp9(ffmpeg_command[j + 1]))
+  ffmpeg_command[i + 2:i + 2] = ["-b:v", "0",  # Constant quality (CRF) mode
+    "-deadline", "good", "-cpu-used", str(VP9_CPU_USED.get(preset, 4)), "-row-mt", "1"]
+
+
 # Subtitle codecs that carry bitmap/image data and cannot be timestamp-rescaled
 IMAGE_SUB_CODECS = {
   "hdmv_pgs_subtitle",
@@ -1026,6 +1060,9 @@ class VideoProcessor:
         "-loglevel", "error",
       ]
 
+    if ext_lower == ".webm" and "libx264" in ffmpeg_command:
+      use_vp9(ffmpeg_command)
+
     if rescaled_subs:
       self._insert_rescaled_subtitles(ffmpeg_command, src_file_path, dst_file_path,
                                       rescaled_subs, rescaled_subs_infos, ext_lower)
@@ -1149,7 +1186,7 @@ class VideoProcessor:
 
       # Determine codec based on container format
       c_s_idx = ffmpeg_command.index("-c:s")
-      sub_codec = "mov_text" if ext_lower == ".mp4" else "copy"
+      sub_codec = {".mp4": "mov_text", ".webm": "webvtt"}.get(ext_lower, "copy")  # WebM: WebVTT only
       ffmpeg_command[c_s_idx + 1] = sub_codec
 
       # Restore per-stream metadata and disposition flags from the source.
