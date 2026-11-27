@@ -41,12 +41,13 @@ DEFAULT_SPEC = {
     "stdout_hex": None,     # raw bytes (hex) written to stdout before progress
     "no_output": False,     # ffmpeg does not create the output file
     "extract_fail": False,  # subtitle extraction fails
+    "chapters": [],         # [[start, end, title or null], ...] reported by ffprobe -show_chapters
 }
 
 # ffmpeg options that do NOT take a value. Every other "-xxx" option consumes the next argument.
 FLAGS_WITHOUT_VALUE = {
     "-vn", "-sn", "-dn", "-an", "-y", "-n", "-hide_banner", "-stats", "-nostats", "-nostdin",
-    "-show_streams", "-show_format",
+    "-show_streams", "-show_format", "-show_chapters",
 }
 
 
@@ -100,6 +101,11 @@ def write_raw_err(spec):
         sys.stderr.buffer.flush()
 
 
+def fmt_chapter_time(t):
+    """ffprobe-style chapter time; strings (e.g. "N/A") are reported unchanged."""
+    return t if isinstance(t, str) else f"{float(t):.6f}"
+
+
 def ffprobe(argv):
     opts, positional = parse_args(argv)
     if not positional:
@@ -127,11 +133,17 @@ def ffprobe(argv):
         write_out(json.dumps({"streams": streams}, ensure_ascii=False))
         return 0
     duration = spec["probe_duration"] if spec["probe_duration"] is not None else f"{float(spec['duration']):.6f}"
-    write_out(json.dumps({"format": {"duration": duration}, "streams": [
+    result = {"format": {"duration": duration}, "streams": [
         {"codec_type": "video", "width": spec["height"] * 16 // 9, "height": spec["height"],
          "r_frame_rate": spec["fps"]},
         {"codec_type": "audio"},
-    ]}))
+    ]}
+    if "-show_chapters" in opts:
+        result["chapters"] = [
+            {"id": i, "time_base": "1/1000", "start_time": fmt_chapter_time(c[0]), "end_time": fmt_chapter_time(c[1]),
+             **({"tags": {"title": c[2]}} if c[2] is not None else {})}
+            for i, c in enumerate(spec["chapters"])]
+    write_out(json.dumps(result, ensure_ascii=False))
     return 0
 
 
@@ -183,6 +195,10 @@ def ffmpeg(argv):
 
     doc = {"fake_ffmpeg": True, "args": argv, "inputs": inputs, "output": dst,
            "tempo": tempo, "filters": filters}
+    for extra in inputs[1:]:
+        if extra.endswith(".ffmeta.txt"):  # FFMETADATA input (rescaled chapters): record its content
+            with open(extra, "r", encoding="utf-8") as f:
+                doc["ffmeta"] = f.read()
     out = None
     if not spec["no_output"]:
         out = open(dst, "w", encoding="utf-8")

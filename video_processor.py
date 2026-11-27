@@ -136,6 +136,36 @@ def find_ffmpeg_on_path():
   return None
 
 
+def ffmeta_escape(text):
+  """Escapes the special characters of the FFMETADATA format."""
+  for ch in ("\\", "=", ";", "#", "\n"):
+    text = text.replace(ch, "\\" + ch)
+  return text
+
+
+def parse_chapters(ffprobe_chapters):
+  """ffprobe's "chapters" JSON list -> [(start_seconds, end_seconds, title or None)]."""
+  chapters = []
+  for ch in ffprobe_chapters:
+    chapters.append((float(ch["start_time"]), float(ch["end_time"]), (ch.get("tags") or {}).get("title")))
+  return chapters
+
+
+def write_scaled_chapters(chapters, tempo):
+  """Writes the chapters, with their times divided by tempo, to a temporary FFMETADATA file and
+  returns its path. ffmpeg keeps the source chapter times when the video/audio are retimed: without
+  this they would point past the end of the output. The caller removes the file."""
+  lines = [";FFMETADATA1"]
+  for start, end, title in chapters:
+    lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={round(start / tempo * 1000)}", f"END={round(end / tempo * 1000)}"]
+    if title:
+      lines.append(f"title={ffmeta_escape(title)}")
+  fd, path = tempfile.mkstemp(prefix="video_chapters_", suffix=".ffmeta.txt")
+  with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+  return path
+
+
 #############################################################################
 class Flag:
   """Boolean flag readable/settable from any thread (unlike tk.BooleanVar, which is Tk state)."""
@@ -861,17 +891,19 @@ class VideoProcessor:
 
   #############################################################################
   def get_metadata_info(self, ffmpeg_path, src_file_path):
-    """Gets media file metadata (Duration and Height) using FFPROBE."""
+    """Gets media file metadata using FFPROBE. Returns (duration, height, fps, success, chapters);
+    chapters is a list of (start_seconds, end_seconds, title or None), see parse_chapters()."""
     try:
       # Derive ffprobe_path from ffmpeg_path
       ffprobe_path = ffprobe_path_for(ffmpeg_path)
       if not os.path.exists(ffprobe_path):
         logging.error(f"FFPROBE not found at: {ffprobe_path}")
-        return None, None, None, False  # Same 4 values as every other return
+        return None, None, None, False, []  # Same 5 values as every other return
 
       ffprobe_cmd = [
         ffprobe_path, '-v', 'error',
         '-show_entries', 'format=duration:stream=width,height,r_frame_rate,codec_type',
+        '-show_chapters',
         '-of', 'json',
         src_file_path
       ]
@@ -896,14 +928,20 @@ class VideoProcessor:
             if height is not None and src_fps is not None:
               break
 
+      try:
+        chapters = parse_chapters(info.get('chapters') or [])
+      except (KeyError, TypeError, ValueError) as e:  # Unusable chapters must not fail the file
+        logging.warning(f"Ignoring unreadable chapters of {src_file_path}: {e}")
+        chapters = []
+
     except subprocess.CalledProcessError as e:
       logging.error(f"FFPROBE error for {src_file_path}: {e.stderr}")
-      return None, None, None, False
+      return None, None, None, False, []
     except Exception as e:
       logging.error(f"Error getting Tag info from {src_file_path}: {e}")
-      return None, None, None, False
+      return None, None, None, False, []
 
-    return total_seconds, height, src_fps, True
+    return total_seconds, height, src_fps, True, chapters
 
 
   #############################################################################
@@ -941,8 +979,9 @@ class VideoProcessor:
 
   #############################################################################
   def generate_ffmpeg_command(self, src_file_path, dst_file_path, relative_path=None, rescaled_subs=None, rescaled_subs_infos=None,
-                              image_subs=None):
-    """Generates FFMPEG command for compression with optional tempo and rescaled subtitles."""
+                              image_subs=None, chapters_file=None):
+    """Generates FFMPEG command for compression with optional tempo and rescaled subtitles.
+    chapters_file: FFMETADATA file with the rescaled chapters (see write_scaled_chapters) or None."""
     # Convert paths to string and handle potential encoding issues
     src_file_path = str(src_file_path)
     base, ext = os.path.splitext(str(dst_file_path))
@@ -1192,6 +1231,14 @@ class VideoProcessor:
         "-reset_timestamps", "1",
       ]
 
+    if chapters_file:
+      # Last input (after any subtitle inputs, whose indices stay unchanged): tags still come from
+      # the source, chapters (rescaled to the tempo) from the file. It has no streams (no -map needed).
+      last_input = max(i for i, a in enumerate(ffmpeg_command) if a == "-i")
+      n_inputs = ffmpeg_command.count("-i")
+      ffmpeg_command[last_input + 2:last_input + 2] = [
+        "-i", str(chapters_file), "-map_metadata", "0", "-map_chapters", str(n_inputs)]
+
     logging.info(f"Process File: FFMPEG command: {' '.join(ffmpeg_command)}")
     return ffmpeg_command
 
@@ -1440,6 +1487,7 @@ class VideoProcessor:
     dst_file_path = None
     tmp_dst_path = None  # Temporary ffmpeg output: renamed to dst_file_path only on success
     tmp_dir = None
+    chapters_file = None  # Temporary FFMETADATA file with the rescaled chapters, always removed
     try:
       # if dst_file_path is None:  # Skip file
       if self.file_info[relative_path]["skipped"]:
@@ -1521,11 +1569,15 @@ class VideoProcessor:
           logging.warning(msg)
           self.post_status(msg)
 
+      # Chapters keep their source times in ffmpeg's output: give it times divided by the tempo
+      if file_data.get("chapters") and tempo_val != 1.0:
+        chapters_file = write_scaled_chapters(file_data["chapters"], tempo_val)
+
       # Generate ffmpeg command for video compression
       ffmpeg_command = self.generate_ffmpeg_command(src_file_path, tmp_dst_path, relative_path,
                                                      rescaled_subs=rescaled_subs,
                                                      rescaled_subs_infos=rescaled_infos if rescaled_subs else None,
-                                                     image_subs=image_subs)
+                                                     image_subs=image_subs, chapters_file=chapters_file)
       if self._shutdown_event.is_set():
         return  # Never start ffmpeg while closing
       # Start FFMPEG process in binary mode for each file (n_threads)
@@ -1622,6 +1674,11 @@ class VideoProcessor:
     finally:
       if tmp_dir and os.path.exists(tmp_dir):
         shutil.rmtree(tmp_dir, ignore_errors=True)
+      if chapters_file is not None:  # ffmpeg has exited (or was killed)
+        try:
+          os.remove(chapters_file)
+        except Exception as e:
+          logging.warning(f"Failed to remove temporary chapters file {chapters_file}: {e}")
       # Ensure process is removed from active processes even if error occurs
       with self.processes_lock:
         if process and process.pid in self.active_processes:
@@ -1674,10 +1731,10 @@ class VideoProcessor:
           else:
             claimed.add(self.real_path_key(dst_file_path))
             # Get media file metadata and calculate size
-            duration, height, src_fps, success = self.get_metadata_info(settings.ffmpeg_path, full_path)
+            duration, height, src_fps, success, chapters = self.get_metadata_info(settings.ffmpeg_path, full_path)
             if success:
               duration_tempo = duration/settings.tempo
-              self.file_info[relative_path] = {"duration": duration_tempo, "height": height, "src_fps": src_fps, "skipped": False,
+              self.file_info[relative_path] = {"duration": duration_tempo, "height": height, "src_fps": src_fps, "chapters": chapters, "skipped": False,
                 "dst": dst_file_path, "msg": dst_msg, "replace_existing": overwrite_option == "Overwrite existing files"}
               # logging.debug(f"{relative_path}: dst_est_sz_kbt={dst_est_sz_kbt}")
               dst_seconds = int(duration_tempo)
