@@ -121,6 +121,19 @@ IMAGE_SUB_CODECS = {
 IMAGE_SUB_CONTAINERS = (".mkv",)
 
 
+def ffprobe_path_for(ffmpeg_path):
+  """ffprobe next to ffmpeg, with the same extension ('.exe' on Windows, none elsewhere)."""
+  return os.path.join(os.path.dirname(ffmpeg_path), "ffprobe" + os.path.splitext(ffmpeg_path)[1])
+
+
+def find_ffmpeg_on_path():
+  """Path of an ffmpeg on PATH that has ffprobe next to it, or None."""
+  ffmpeg_path = shutil.which("ffmpeg")
+  if ffmpeg_path and os.path.isfile(ffprobe_path_for(ffmpeg_path)):
+    return os.path.normpath(ffmpeg_path)
+  return None
+
+
 #############################################################################
 class Flag:
   """Boolean flag readable/settable from any thread (unlike tk.BooleanVar, which is Tk state)."""
@@ -463,6 +476,7 @@ class VideoProcessor:
     self.status_text = None
     self.start_time = None
     self.settings = None  # ProcessingSettings of the current run (see snapshot_settings)
+    self.ffmpeg_path_note = None  # Set if this run uses an ffmpeg found on PATH
     self.file_info = {}
     self.processing_complete = False
     self.processed_files_set = set()
@@ -820,14 +834,21 @@ class VideoProcessor:
 
   #############################################################################
   def check_executables(self):
-    """Verifies that FFMPEG and FFPROBE executables exist."""
-    ffmpeg_path = self.ffmpeg_path.get()
-    if not os.path.exists(ffmpeg_path):
-      return False, f"FFMPEG not found at: {ffmpeg_path}\nPlease check and update the path in the config file."
+    """Verifies that FFMPEG and FFPROBE executables exist. If the configured ffmpeg does not
+    exist, an ffmpeg found on PATH is used instead (and replaces the configured path)."""
+    ffmpeg_path = self.ffmpeg_path.get().strip()
+    if not os.path.isfile(ffmpeg_path):
+      found = find_ffmpeg_on_path()
+      if found is None:
+        return False, (f"FFMPEG not found at: {ffmpeg_path}\nand no ffmpeg (with ffprobe next to it) found on PATH."
+                       "\nPlease check and update the path in the config file.")
+      logging.info(f"FFMPEG not found at: {ffmpeg_path}; using {found} (found on PATH)")
+      self.ffmpeg_path.set(found)
+      ffmpeg_path = found
 
-    ffprobe_path = os.path.join(os.path.dirname(ffmpeg_path), "ffprobe.exe")
+    ffprobe_path = ffprobe_path_for(ffmpeg_path)
     if not os.path.exists(ffprobe_path):
-      return False, f"FFPROBE not found at: {ffprobe_path}\nIt should be in the same folder as ffmpeg.exe."
+      return False, f"FFPROBE not found at: {ffprobe_path}\nIt should be in the same folder as ffmpeg."
 
     return True, ""
 
@@ -837,7 +858,7 @@ class VideoProcessor:
     """Gets media file metadata (Duration and Height) using FFPROBE."""
     try:
       # Derive ffprobe_path from ffmpeg_path
-      ffprobe_path = os.path.join(os.path.dirname(ffmpeg_path), "ffprobe.exe")
+      ffprobe_path = ffprobe_path_for(ffmpeg_path)
       if not os.path.exists(ffprobe_path):
         logging.error(f"FFPROBE not found at: {ffprobe_path}")
         return None, None, None, False  # Same 4 values as every other return
@@ -1457,7 +1478,7 @@ class VideoProcessor:
       dropped_subs = []  # Subtitle streams that cannot be kept with the tempo (reported)
       tempo_val = self.settings.tempo
       if tempo_val != 1.0:
-        ffprobe_bin = os.path.join(os.path.dirname(self.settings.ffmpeg_path), "ffprobe.exe")
+        ffprobe_bin = ffprobe_path_for(self.settings.ffmpeg_path)
         streams = self.probe_subtitle_streams(src_file_path, ffprobe_bin)
         text_streams = [s for s in streams if s["codec"] not in IMAGE_SUB_CODECS]
         image_streams = [s for s in streams if s["codec"] in IMAGE_SUB_CODECS]
@@ -1798,7 +1819,8 @@ class VideoProcessor:
     if not self.validate_tempo():
       return
 
-    # Verify FFMPEG/FFPROBE paths
+    # Verify FFMPEG/FFPROBE paths (may replace a missing ffmpeg with one found on PATH)
+    configured_ffmpeg_path = self.ffmpeg_path.get()
     success, error_msg = self.check_executables()
     if not success:
       messagebox.showerror("Executable Not Found", error_msg)
@@ -1818,6 +1840,10 @@ class VideoProcessor:
     self.status_text.config(state=tk.NORMAL)
     self.status_text.delete(1.0, tk.END)
     self.status_text.config(state=tk.DISABLED)
+    # Shown with "Starting processing..." (the scan replaces the status text)
+    self.ffmpeg_path_note = None
+    if self.ffmpeg_path.get() != configured_ffmpeg_path:
+      self.ffmpeg_path_note = f"FFMPEG not found at: {configured_ffmpeg_path}; using {self.ffmpeg_path.get()} (found on PATH)"
 
     self.processing_complete = False
     self.active_threads = 0
@@ -1910,6 +1936,8 @@ class VideoProcessor:
     self.total_progress.set_progress(0)
 
     self.start_time = time.time()
+    if self.ffmpeg_path_note:
+      self.update_status(self.ffmpeg_path_note)
     msg = "Starting processing..."
     self.update_status(msg)
     logging.info(msg)
