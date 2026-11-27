@@ -928,7 +928,7 @@ class VideoProcessor:
         "-crf", crf_val,
 #        "-cpu-used", "8",
         # Audio options
-        "-map", "0:a",
+        "-map", "0:a?",  # Optional: videos without audio convert too
         "-c:a", audio_codec,
         "-b:a", audio_br,
         "-ac", "2",
@@ -971,7 +971,7 @@ class VideoProcessor:
         "-crf", "25",
 #        "-cpu-used", "8",
         # Audio options
-        "-map", "0:a",
+        "-map", "0:a?",  # Optional: videos without audio convert too
         "-c:a", audio_codec,
         "-b:a", "64k",
         # Subtitles
@@ -1009,7 +1009,7 @@ class VideoProcessor:
         "-g", "240",
         "-aq-mode", "0",
         # Audio options
-        "-map", "0:a",
+        "-map", "0:a?",  # Optional: videos without audio convert too
         "-c:a", audio_codec,
         "-b:a", "80k",
         # Subtitles
