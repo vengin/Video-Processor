@@ -1723,33 +1723,51 @@ class VideoProcessor:
     num_threads = min(self.settings.n_threads, self.total_files)
     self.active_threads = num_threads
 
+    # Every worker gets its own first file up front, so each progress bar shows a file. Otherwise the
+    # first worker could take all quick files (skipped/errored) before the others even started.
+    first_items = []
+    for _ in range(num_threads):
+      try:
+        first_items.append(self.queue.get_nowait())
+        self.queue.task_done()  # Taken out of the queue: the worker processes it directly
+      except queue.Empty:
+        first_items.append(None)
+
     for i in range(num_threads):
-      thread = threading.Thread(target=self.worker, args=(i,), name=f"Worker-{i}")
+      thread = threading.Thread(target=self.worker, args=(i, first_items[i]), name=f"Worker-{i}")
       thread.daemon = True  # Make thread daemon so it doesn't prevent program exit
       self.threads.append(thread)
       thread.start()
 
 
   #############################################################################
-  def worker(self, thread_index):
-    """Worker function for each thread, processing files from the queue."""
+  def worker(self, thread_index, first_item=None):
+    """Worker function for each thread: processes first_item (if any), then files from the queue."""
     progress_bar = self.progress_bars[thread_index]
 
     while not self._shutdown_event.is_set():  # Check shutdown flag
       try:
-        # Reduced timeout to make thread more responsive to shutdown
-        file_path, relative_path = self.queue.get(timeout=0.1)
+        from_queue = first_item is None
+        if from_queue:
+          # Reduced timeout to make thread more responsive to shutdown
+          file_path, relative_path = self.queue.get(timeout=0.1)
+        else:
+          (file_path, relative_path), first_item = first_item, None
 
         # Reset progress bar state for the new file (filename part will be updated in process_file)
         # We don't reset progress here, it will be done in process_file along with the brand-new filename.
 
         # Check shutdown flag immediately after getting item
         if file_path is None or self._shutdown_event.is_set():
-          self.queue.task_done()
+          if from_queue:
+            self.queue.task_done()
           break
 
-        self.process_file(file_path, relative_path, progress_bar)
-        self.queue.task_done()
+        try:
+          self.process_file(file_path, relative_path, progress_bar)
+        finally:
+          if from_queue:
+            self.queue.task_done()  # Exactly once per queued item
 
         # Check if this was the last file
         with self.processed_files_lock:
@@ -1762,10 +1780,8 @@ class VideoProcessor:
         if len(self.processed_files_set) >= self.total_files:
           break
         continue
-      except Exception as e:
-        # Exceptions are already logged in process_file
-        self.queue.task_done()  # Ensure task is marked as done even on error
-        continue
+      except Exception:
+        continue  # Exceptions are already logged in process_file (task_done() was called above)
 
     # Last event of this worker; process_gui_queue() finishes processing after the last one
     self.gui_queue.put(("worker_done",))
