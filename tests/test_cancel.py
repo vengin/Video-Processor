@@ -175,3 +175,15 @@ def test_per_file_cancel_still_keeps_its_partial_output(make_app):
   env.run(timeout=30)
   assert dst_files(env) == ["a_cancelled.mp4", "b.mp4"]
   assert "Cancelled." not in env.status()  # The run itself was not cancelled
+
+
+def test_cancel_when_every_file_started_is_not_shown_complete(make_app):
+  """All files were started (none waiting): the overall bar still keeps the progress reached."""
+  env = make_app({"n_threads": 2})
+  env.video("a.mp4", steps=2, step_delay=0.05, hang=60)
+  env.video("b.mp4", steps=2, step_delay=0.05, hang=60)
+  app = env.app
+  cancel_when(env, lambda: running(app, "a.mp4", "b.mp4"))
+  env.run(timeout=30)
+  total = app.total_progress
+  assert total.progress_var.get() < 100 and not total.filename_var.get().startswith("100%"), total.filename_var.get()
