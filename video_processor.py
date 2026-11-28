@@ -646,6 +646,7 @@ class VideoProcessor:
     self.error_files = 0
     self.skipped_files = 0
     self.cancelled_files = 0
+    self.cancel_requested = False  # Cancel button: this run stops (the app stays open)
     self.status_text = None
     self.start_time = None
     self.settings = None  # ProcessingSettings of the current run (see snapshot_settings)
@@ -916,8 +917,13 @@ class VideoProcessor:
     self.on_preset_change()  # initialize state
 
     # Run button
-    self.run_button = tk.Button(self.master, text="Run", command=self.start_processing, state=tk.NORMAL, height=2, width=20)
-    self.run_button.grid(row=6, column=1, pady=10)  # Added pady for vertical space
+    run_frame = ttk.Frame(self.master)
+    run_frame.grid(row=6, column=1, pady=10)  # Added pady for vertical space
+    self.run_button = tk.Button(run_frame, text="Run", command=self.start_processing, state=tk.NORMAL, height=2, width=20)
+    self.run_button.pack(side=tk.LEFT)
+    # Cancel button: enabled while processing (see start_processing/finish_processing)
+    self.cancel_button = tk.Button(run_frame, text="Cancel", command=self.cancel_processing, state=tk.DISABLED, height=2, width=10)
+    self.cancel_button.pack(side=tk.LEFT, padx=(10, 0))
 
     # Create a frame to hold the status_text and scrollbar
     status_frame = ttk.Frame(self.master)
@@ -1566,7 +1572,7 @@ class VideoProcessor:
       raise
     finally:
       # Check if the process was cancelled
-      if not progress_bar.cancelled.get():
+      if not progress_bar.cancelled.get() and not self.cancel_requested:
         self.post_bar(progress_bar, progress=100)
       with self.processed_seconds_arr_lock:
         self.running_files.pop(relative_path, None)  # Before the event below: no later remaining time
@@ -1798,8 +1804,8 @@ class VideoProcessor:
                                                      rescaled_subs=rescaled_subs,
                                                      rescaled_subs_infos=rescaled_infos if rescaled_subs else None,
                                                      image_subs=image_subs, chapters_file=chapters_file)
-      if self._shutdown_event.is_set():
-        return  # Never start ffmpeg while closing
+      if self.stopping():
+        return  # Never start ffmpeg while closing or cancelled
       # Start FFMPEG process in binary mode for each file (n_threads)
       process = subprocess.Popen(
         ffmpeg_command,
@@ -1813,7 +1819,7 @@ class VideoProcessor:
       )
       # Add process to active processes list; on_closing() may already have killed the others
       with self.processes_lock:
-        if self._shutdown_event.is_set():
+        if self.stopping():
           process.kill()  # kill_active_processes() already ran (or runs after this): end it now
         else:
           self.active_processes[process.pid] = process
@@ -1822,7 +1828,23 @@ class VideoProcessor:
       # Monitor and update each audio file processing progress
       return_code, last_err_msg = self.monitor_progress(process, progress_bar, dst_time, relative_path)
 
-      if not progress_bar.cancelled.get():
+      if self.cancel_requested and return_code != 0 and not progress_bar.cancelled.get():
+        # Stopped by the Cancel button: the unfinished output is deleted (not kept as '_cancelled')
+        progress_bar.cancelled.set(True)  # Red bar
+        self.post_bar(progress_bar, f"Cancelled: {relative_path}")
+        self.post_status(" | Cancelled", append_to=self.status_line(relative_path))
+        with self.processed_files_lock:
+          self.cancelled_files += 1
+        try:
+          process.wait(timeout=2.0)  # Releases the output file
+        except subprocess.TimeoutExpired:
+          pass
+        try:
+          if os.path.exists(tmp_dst_path):
+            os.remove(tmp_dst_path)
+        except OSError as e:
+          logging.warning(f"Failed to remove unfinished output {tmp_dst_path}: {e}")
+      elif not progress_bar.cancelled.get():
         # Success is decided by ffmpeg's exit code (a failed run may leave a partial output)
         if return_code != 0:
           raise RuntimeError(f"ffmpeg exited with code {return_code}" + (f": {last_err_msg}" if last_err_msg else ""))
@@ -1933,8 +1955,8 @@ class VideoProcessor:
       # Destination inside the source tree: do not pick up its outputs as inputs
       dirs[:] = [d for d in dirs if self.real_path_key(os.path.join(root, d)) != dst_dir_key]
       for file in sorted(files):
-        if self._shutdown_event.is_set():
-          return  # Closing: stop scanning (no worker is started)
+        if self.stopping():
+          return  # Closing or cancelled: stop scanning (no worker is started)
         if file.lower().endswith(VID_EXT):
           full_path = os.path.join(root, file)
           relative_path = os.path.relpath(full_path, resolved_src_dir)
@@ -2025,7 +2047,7 @@ class VideoProcessor:
     """Worker function for each thread: processes first_item (if any), then files from the queue."""
     progress_bar = self.progress_bars[thread_index]
 
-    while not self._shutdown_event.is_set():  # Check shutdown flag
+    while not self.stopping():  # Check shutdown/cancel flag
       try:
         from_queue = first_item is None
         if from_queue:
@@ -2038,7 +2060,7 @@ class VideoProcessor:
         # We don't reset progress here, it will be done in process_file along with the brand-new filename.
 
         # Check shutdown flag immediately after getting item
-        if file_path is None or self._shutdown_event.is_set():
+        if file_path is None or self.stopping():
           if from_queue:
             self.queue.task_done()
           break
@@ -2065,6 +2087,43 @@ class VideoProcessor:
 
     # Last event of this worker; process_gui_queue() finishes processing after the last one
     self.gui_queue.put(("worker_done",))
+
+
+  #############################################################################
+  def stopping(self):
+    """True once the run must stop: the window is closing or Cancel was confirmed."""
+    return self._shutdown_event.is_set() or self.cancel_requested
+
+
+  #############################################################################
+  def cancel_processing(self):
+    """Cancel button (main thread): after confirmation stops the run. Finished outputs are kept;
+    running (also paused) conversions are stopped and their unfinished outputs deleted; waiting
+    files are not started. (A double-click on a bar cancels one file and keeps its partial output.)"""
+    if self.processing_complete or self.cancel_requested:
+      return
+    if not messagebox.askyesno("Cancel Processing",
+        "Cancel processing?\n\nFinished files are kept; files being converted are stopped "
+        "and their unfinished outputs deleted."):
+      return
+    if self.processing_complete:  # The run ended while the question was shown
+      return
+    self.cancel_requested = True
+    self.cancel_button.config(state=tk.DISABLED)
+    msg = "Cancelling..."
+    self.update_status(msg)
+    logging.info(msg)
+    with self.processed_seconds_arr_lock:
+      self.pending_files.clear()  # Waiting files will not run (remaining times)
+    while True:  # Waiting files are never started
+      try:
+        self.queue.get_nowait()
+        self.queue.task_done()
+      except queue.Empty:
+        break
+    # Stop the running ffmpeg processes off the main thread; a process started after this is
+    # killed when it registers (see process_file)
+    threading.Thread(target=self.kill_active_processes, name="Cancel", daemon=True).start()
 
 
   #############################################################################
@@ -2153,6 +2212,7 @@ class VideoProcessor:
     self.skipped_files = 0
     self.error_files = 0  # Every counter starts from zero on every run
     self.cancelled_files = 0
+    self.cancel_requested = False
     self.processed_files_set.clear()
     with self.processed_seconds_arr_lock:
       self.processed_seconds_arr.clear()  # Per-run progress, drop previous run's seconds
@@ -2178,6 +2238,7 @@ class VideoProcessor:
     # Disabled at once: the scan below may take a while
     self.run_button.config(state=tk.DISABLED)
     self.show_remaining_time_cb.state(["disabled"])  # This run uses the snapshot value
+    self.cancel_button.config(state=tk.NORMAL)
     self.update_status("Scanning source files...")
 
     # Find, count and queue all video files in a background thread (ffprobe per file), so the
@@ -2208,8 +2269,8 @@ class VideoProcessor:
     """Main thread: creates the progress bars and starts the workers after the scan.
     Returns False if there is nothing to process (processing already finished)."""
     self.scanning = False
-    # Check, if there are no video files to process (or the scan failed)
-    if not ok or self.total_files == 0:
+    # Check, if there are no video files to process (or the scan failed or was cancelled)
+    if not ok or self.total_files == 0 or self.stopping():
       self.finish_processing(False)
       return False
     # Create progress bars dynamically
@@ -2360,16 +2421,20 @@ class VideoProcessor:
 
     # Example msg: "3 Files Total: 1 processed, 1 Skipped, 1 Error. Compression ratio  3.95"
     # Add Total and Processed files
-    msg = f"{self.total_files} Files Total: {self.processed_files} Processed"
+    msg = "Cancelled. " if self.cancel_requested else ""
+    msg += f"{self.total_files} Files Total: {self.processed_files} Processed"
     # Add non-zero Skipped files
     if self.skipped_files:
       msg += f", {self.skipped_files} Skipped"
     # Add non-zero Error files
     if self.error_files:
       msg += f", {self.error_files} Errors"
-    # Add non-zero Cancelled files
-    if self.cancelled_files:
-      msg += f", {self.cancelled_files} Cancelled"
+    # Add non-zero Cancelled files (Cancel button: also the files never started)
+    cancelled = self.cancelled_files
+    if self.cancel_requested:
+      cancelled += max(0, self.total_files - self.files_done())
+    if cancelled:
+      msg += f", {cancelled} Cancelled"
     # Add Processing time
     if (processing_time != 0) and (self.skipped_files < self.total_files):
       msg += f" in {processing_time_str}."
@@ -2381,10 +2446,13 @@ class VideoProcessor:
     self.update_status("\n" + msg)
     logging.info(msg)
     self.run_button.config(state=tk.NORMAL)
+    self.cancel_button.config(state=tk.DISABLED)
     self.show_remaining_time_cb.state(["!disabled"])
 
-    # 100%
-    if hasattr(self, 'total_progress'):
+    # 100% (cancelled: the overall bar keeps the progress reached, without a remaining time)
+    if getattr(self, 'total_progress', None) is not None and self.cancel_requested:
+      self.total_progress.set_info("")
+    elif hasattr(self, 'total_progress'):
       total_progress_message = f"100%  {self.files_done()}/{self.total_files}"
       self.total_progress.set_progress(100)
       self.total_progress.set_display_text(total_progress_message)
