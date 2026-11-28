@@ -2,20 +2,27 @@
 
 A Python GUI application for video files batch processing, with compression and tempo (speed) change, to reduce file size. The application uses FFmpeg (and FFprobe) for video processing in multi-threading mode and supports multiple video formats.
 
-![Video Compression Processor GUI](./docs/Video-Compression-Processor(GUI).png)
+![Video Compression Processor while processing: per-file and overall progress with remaining time](./docs/Video-Compression-Processor(GUI).png)
 
 ## Features
 
 - Video compression
 - Batch processing with multi-threading support
 - Change video files tempo (with preserving the pitch)
-- Supports multiple video formats (MP4, MKV, AVI, WEBM, FLV, WMV)
+- Supports multiple video formats (MP4, MKV, AVI, WEBM, FLV, WMV, TS); videos without an audio track too
+- WebM files stay WebM: the H.264 presets encode them with VP9 and Opus (see [WebM](#webm))
 - Automatic FPS adjustment for Tempo > 1 to keep output smooth (e.g. 24 fps at Tempo 1.5 becomes 36 fps)
 - Manual FPS override via FPS checkbox + FPS entry
+- Subtitles and chapters are kept and retimed to the new tempo (see [Subtitles and chapters](#subtitles-and-chapters))
 - Dynamic progress tracking for individual files and overall progress, based on processed time feedback from FFMPEG
-- Configurable file overwrite behavior (Skip/Overwrite/Rename)
-- Settings persistence between sessions (saves its configuration in a config file)
+- Remaining time for every file being converted and for the whole run (optional, see [Progress and remaining time](#progress-and-remaining-time))
+- **Cancel** button: stops the run, keeps the finished files
 - File processsing Cancelation🔴 (left double-click) or Pausing🟡 / Resuming🟢 (right-click)
+- Optional preserving of the original modification time
+- Configurable file overwrite behavior (Skip/Overwrite/Rename)
+- Unicode (e.g. Cyrillic) file names, also in the log file (UTF-8)
+- Resizable window
+- Settings persistence between sessions (saves its configuration in a config file)
 
 ## Requirements
 
@@ -37,11 +44,15 @@ A Python GUI application for video files batch processing, with compression and 
 The application saves its configuration in `video_processor_config.ini`. This file is always resolved relative to the directory where the script is located.
 
 The configuration includes:
-- **FFmpeg path**: This must be an **absolute path** to the FFmpeg executable.
+- **FFmpeg path**: This must be an **absolute path** to the FFmpeg executable. If there is no ffmpeg at this path, an ffmpeg found on the `PATH` (with ffprobe next to it) is used instead, and the status window says so.
 - Last used input (source) and output (destination) directories
-- Tempo value
+- Tempo value, Adjust FPS and FPS settings
 - Number of processing threads
 - Overwrite options
+- Encoding preset and the Preset3: Custom options
+- Preserve original modification time and Show remaining time preferences
+
+The configuration is saved when the application is closed. To edit `video_processor_config.ini` by hand (e.g. the FFmpeg path, which has no field in the window), close the application first; otherwise it writes its own values back when it closes.
 
 ## Usage
 
@@ -51,24 +62,37 @@ The configuration includes:
    - Relative paths are resolved starting from the directory where the script itself is located.
 3. Adjust tempo value (0.1-2.0, where 1.0 is normal speed)
 4. Enable "Adjust FPS" when Tempo > 1 to keep the output smooth by increasing FPS proportionally (for example, 24 fps @ Tempo 1.5 -> 36 fps)
-5. Choose number of processing threads (1-DFLT_N_THREADS_MAX)
+5. Choose number of processing threads (1-16)
 6. Select file overwrite behavior:
    - Skip existing files
    - Overwrite existing files
    - Rename existing files
 7. Select Encoding Preset (Slow, Fast, or Custom)
-8. Click "Run" to start processing
+8. Optionally enable "Preserve Original Modification Time" and "Show remaining time"
+9. Click "Run" to start processing
+10. Optionally click "Cancel" to stop the run, or pause/cancel single files (see [Interaction](#interaction))
+
+The settings are taken when "Run" is clicked: changing them during a run affects the next run only ("Show remaining time" is locked until the run ends).
+
+## Progress and remaining time
+
+Each thread has its own progress bar showing the file it converts; the overall progress bar shows the progress of the whole run (by video duration) and the number of finished files.
+
+With **Show remaining time** enabled (default), every progress bar shows the remaining time at its right edge: the time until that file is finished, and on the overall bar the time until the whole run is finished. The times are estimated from the measured encoding speed and take into account that files speed up when other files finish and that waiting files start later. They appear a few seconds after the start (once the speed is measured) and count down steadily. A paused file shows no remaining time, and neither does the overall bar while a file is paused. With the option disabled, nothing is calculated.
 
 ## Interaction
 
+- **Cancel button** (next to "Run", enabled while processing): after confirmation stops the whole run. Finished files are kept; files being converted (also paused ones) are stopped and their unfinished outputs deleted (their progress bars turn red: "Cancelled: ..."); waiting files are not started. A later run with "Skip existing files" continues with the files that were not finished.
 - **Pause/Resume**: Right-click on a file progress bar in processing list to Pause🟡 or Resume🟢 its processing.
-- **Cancel**: Double-click on a file progress bar in processing list to Cancel🔴 its processing.
+- **Cancel one file**: Double-click on a file progress bar in processing list to Cancel🔴 its processing. Its partial output is kept as `<name>_cancelled<ext>`, and the next waiting file starts on that bar.
+
+![Video Compression Processor: a paused file (yellow) and a cancelled file (red)](./docs/Video-Compression-Processor_Pause-Cancel(GUI).png)
 
 | File Processing Status      | Progress Bar Color      |
 | ------------- | ------------- |
 | Normal processing; Resumed; next after Canceled | 🟢 Green |
 | Paused (right-click); or when "Cancel Processing?" message box is shown after a left double-click | 🟡 Yellow |
-| Canceled (and there are no next files to schedule) | 🔴 Red |
+| Canceled (and there are no next files to schedule); stopped by the Cancel button | 🔴 Red |
 
 ## Processing Options
 
@@ -80,9 +104,11 @@ The configuration includes:
   - < 1.0: Slower playback
   - 1.0: Normal speed
   - \> 1.0: Faster playback
-- **Threads**: 1-DFLT_N_THREADS_MAX concurrent processing threads
+- **Threads**: 1-16 concurrent processing threads
 - **Adjust FPS**: when enabled and Tempo > 1, the output framerate is increased proportionally to avoid jerkiness (e.g. 24 → 36 fps at 1.5× speed)
 - **FPS**: enable the FPS checkbox to set a specific output framerate via the FPS entry
+- **Preserve Original Modification Time**: If checked, each output file gets the modification time of its source file
+- **Show remaining time**: If checked (default), the progress bars show the remaining time (see [Progress and remaining time](#progress-and-remaining-time))
 - **Overwrite Options**:
   - Skip: Preserve existing files
   - Overwrite: Replace existing files
@@ -140,9 +166,24 @@ ffmpeg_tempo_params = [
 ffmpeg_command[3:5] = ffmpeg_tempo_params
 ```
 
+ffmpeg writes into a temporary `<name>.part<ext>` file in the destination folder, which is renamed to `<name><ext>` only when ffmpeg succeeds (exit code 0). A failed or stopped conversion leaves no partial output with the final name, so "Skip existing files" never skips it on the next run.
+
+### WebM
+
+WebM can only hold VP8/VP9/AV1 video, Opus/Vorbis audio and WebVTT subtitles. For `.webm` files the H.264 presets (Preset2: Fast and Preset3: Custom) therefore encode the video with VP9 (`libvpx-vp9`, `-b:v 0` constant quality); the CRF is converted to the VP9 scale (e.g. CRF 23 becomes 31) and the `-preset` to VP9's `-cpu-used` speed. Audio is encoded with Opus (all presets). VP9 encodes slower than H.264.
+
+## Subtitles and chapters
+
+With a tempo other than 1:
+- **Text subtitles** (SRT, ASS/SSA, ...) are extracted, retimed to the new tempo and added back (MP4: `mov_text`, WebM: WebVTT, other containers: unchanged format).
+- **Image subtitles** (PGS, DVD, DVB) are kept in MKV outputs, with their start times rescaled by ffmpeg (`-itsscale`); their display durations are not rescaled. Other containers cannot hold them, so they are dropped, with a note in the status window.
+- **Chapters** keep their source times in ffmpeg's output, so the application passes them with their times divided by the tempo as a temporary FFMETADATA input (`-map_metadata 0 -map_chapters N`); the other metadata comes from the source.
+
+Temporary subtitle and chapter files are always removed.
+
 ## Logging
 
-The application logs processing details and errors to `video_processor.log` file ('INFO' or 'DEBUG' modes).
+The application logs processing details and errors to `video_processor.log` file ('INFO' or 'DEBUG' modes). The log file is written in UTF-8, so non-ASCII (e.g. Cyrillic) file names appear as they are.
 
 ## Preset3: Custom
 
