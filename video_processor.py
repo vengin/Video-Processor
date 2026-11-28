@@ -197,9 +197,8 @@ def format_eta(seconds):
 
 def time_left_text(seconds):
   """Remaining (wall-clock) time for a progress bar, e.g. '1:15'; '' if unknown (None) or none left."""
-  if seconds is None or seconds <= 0:
-    return ""
-  return format_eta(seconds)
+  text = format_eta(seconds) if seconds is not None else "0:00"
+  return "" if text == "0:00" else text  # Also under a second (e.g. at 100%, ffmpeg finishing)
 
 
 class RateMeter:
@@ -367,8 +366,10 @@ class CustomProgressBar(tk.Canvas):
 
   #############################################################################
   def set_progress(self, value):
-    """Sets the progress value and redraws the bar."""
+    """Sets the progress value and redraws the bar; a full bar has no remaining time."""
     self.progress_var.set(value)
+    if value >= 100:
+      self.info_var.set("")
     self.draw_progress_bar()
 
 
@@ -1634,7 +1635,7 @@ class VideoProcessor:
     if estimate is None:
       self.shown_time_left.pop(key, None)
       return None
-    if previous is not None:
+    if previous is not None and estimate >= 1:  # Under a second left (e.g. at 100%): no countdown
       counted_down = max(0.0, previous[0] - (now - previous[1]))
       if abs(estimate - counted_down) <= max(ETA_TOLERANCE, ETA_TOLERANCE_PCT * estimate):
         estimate = counted_down

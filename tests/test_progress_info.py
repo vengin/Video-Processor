@@ -24,6 +24,8 @@ def test_time_left_text():
   assert vp.time_left_text(3725) == "1:02:05"
   assert vp.time_left_text(None) == ""  # Unknown
   assert vp.time_left_text(0) == ""     # Nothing left
+  assert vp.time_left_text(0.4) == ""   # Not '0:00'
+  assert vp.time_left_text(0.6) == "0:01"
   assert vp.time_left_text(-1) == ""
 
 
@@ -97,6 +99,8 @@ def test_shown_time_counts_down_steadily(env):
   assert app.steady_time_left("a", 98.9, now=2.0) == 98.0   # Never ticks up by a little
   assert app.steady_time_left("a", 80.0, now=3.0) == 80.0   # Real change: follow at once
   assert app.steady_time_left("a", None, now=4.0) is None   # Unknown: nothing shown
+  assert app.steady_time_left("b", 3.0, now=0.0) == 3.0
+  assert app.steady_time_left("b", 0.0, now=1.0) == 0.0     # Converted (100%): no stale 0:02 countdown
 
 
 def record_info(monkeypatch):
@@ -117,7 +121,7 @@ LEFT = re.compile(r"^\d+:\d\d(:\d\d)?$")
 def test_file_bar_shows_time_left_then_clears(make_app, monkeypatch, short_spans):
   calls = record_info(monkeypatch)
   env = make_app({"tempo": 2.0, "n_threads": 1})
-  env.video("a.mp4", duration=80000, steps=4, step_delay=0.2)  # Long video: time left > 0
+  env.video("a.mp4", duration=80000, steps=12, step_delay=0.2)  # Long video: time left > 0
   env.run()
   bar = env.app.progress_bars[0]
   infos = [info for b, info in calls if b is bar]
@@ -206,3 +210,31 @@ def test_paused_file_shows_no_time_and_neither_does_the_run(make_app, monkeypatc
   env.run()
   assert seen
   assert all(paused == "" and total == "" for paused, total, _ in seen), seen
+
+
+def test_full_bar_shows_no_time(make_app, monkeypatch, short_spans):
+  """After each GUI update (what the user sees) a full bar never shows a remaining time."""
+  seen = []
+  original = vp.VideoProcessor.process_gui_queue
+
+  def process_gui_queue(self):
+    original(self)
+    seen.extend((bar.progress_var.get(), bar.info_var.get()) for bar in self.progress_bars)
+  monkeypatch.setattr(vp.VideoProcessor, "process_gui_queue", process_gui_queue)
+  env = make_app({"n_threads": 1})
+  env.video("a.mp4", duration=80000, steps=12, step_delay=0.2)
+  env.video("b.mp4", duration=80000, steps=12, step_delay=0.2)
+  env.run()
+  assert [info for _, info in seen if info]  # Times were shown ...
+  assert not [(p, i) for p, i in seen if p >= 100 and i], seen  # ... but never on a full bar
+
+
+def test_full_bar_clears_its_time(env):
+  bar = vp.CustomProgressBar(env.root, width=600, height=20)
+  bar.set_display_text("a.mp4")
+  bar.set_progress(90)
+  bar.set_info("0:05")
+  bar.set_progress(99)
+  assert bar.info_var.get() == "0:05"
+  bar.set_progress(100)  # Converted: the time is not kept until the next remaining-time update
+  assert bar.info_var.get() == "" and set(text_items(bar)) == {"a.mp4"}
