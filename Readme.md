@@ -17,6 +17,7 @@ A Python GUI application for video files batch processing, with compression and 
 - Dynamic progress tracking for individual files and overall progress, based on processed time feedback from FFMPEG
 - Remaining time for every file being converted and for the whole run (optional, see [Progress and remaining time](#progress-and-remaining-time))
 - **Cancel** button: stops the run, keeps the finished files
+- List of the failed files with the reasons at the end of a run (see [Summary](#summary))
 - File processsing Cancelation🔴 (left double-click) or Pausing🟡 / Resuming🟢 (right-click)
 - Optional preserving of the original modification time
 - Configurable file overwrite behavior (Skip/Overwrite/Rename)
@@ -73,6 +74,18 @@ The configuration is saved when the application is closed. To edit `video_proces
 10. Optionally click "Cancel" to stop the run, or pause/cancel single files (see [Interaction](#interaction))
 
 The settings are taken when "Run" is clicked: changing them during a run affects the next run only ("Show remaining time" is locked until the run ends).
+
+## Summary
+
+When a run ends, the status window shows a summary line, e.g. `12 Files Total: 9 Processed, 1 Skipped, 2 Errors in 3 min 5 sec. Compression ratio 4.20.` If files failed, they are listed below it in name order, each with the reason (ffmpeg's error message or the application's own), e.g.:
+
+```
+Failed files (2):
+  broken.mkv: ffprobe could not read the file
+  sub\lecture 07.mp4: ffmpeg exited with code 1: Invalid data found when processing input
+```
+
+Skipped and cancelled files are not listed. The summary and the list are also written to the log file.
 
 ## Progress and remaining time
 

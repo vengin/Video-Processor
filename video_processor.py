@@ -644,6 +644,7 @@ class VideoProcessor:
     self.total_dst_sz = 0  # Output size of successfully converted files (compression ratio)
     self.total_src_sz = 0  # Source size of successfully converted files (compression ratio)
     self.error_files = 0
+    self.failed_files = []  # (relative path, reason) of the failed files, listed by finish_processing()
     self.skipped_files = 0
     self.cancelled_files = 0
     self.cancel_requested = False  # Cancel button: this run stops (the app stays open)
@@ -1892,8 +1893,10 @@ class VideoProcessor:
       msg = f"Error processing {relative_path}: {e}"
       logging.exception(msg)
       self.post_status(msg)
+      reason = str(e).strip().splitlines()
       with self.processed_files_lock:
         self.error_files += 1
+        self.failed_files.append((relative_path, reason[0] if reason else type(e).__name__))
 
       # Wait briefly to ensure ffmpeg process has fully terminated and released the file handle
       if process:
@@ -1991,6 +1994,7 @@ class VideoProcessor:
               scan_errors.append(msg)
               with self.processed_files_lock:
                 self.error_files += 1
+                self.failed_files.append((relative_path, "ffprobe could not read the file"))
               # Ensure file_info is populated even on failure to avoid KeyError later
               self.file_info[relative_path] = {"duration": 0, "skipped": True}
 
@@ -2211,6 +2215,7 @@ class VideoProcessor:
     self.processed_files = 0
     self.skipped_files = 0
     self.error_files = 0  # Every counter starts from zero on every run
+    self.failed_files = []
     self.cancelled_files = 0
     self.cancel_requested = False
     self.processed_files_set.clear()
@@ -2445,6 +2450,12 @@ class VideoProcessor:
     # Display message
     self.update_status("\n" + msg)
     logging.info(msg)
+    # Failed files, one line each with the reason (in name order)
+    if self.failed_files:
+      lines = [f"Failed files ({len(self.failed_files)}):"]
+      lines += [f"  {path}: {reason}" for path, reason in sorted(self.failed_files)]
+      self.update_status("\n".join(lines))
+      logging.info("\n".join(lines))
     self.run_button.config(state=tk.NORMAL)
     self.cancel_button.config(state=tk.DISABLED)
     self.show_remaining_time_cb.state(["!disabled"])
