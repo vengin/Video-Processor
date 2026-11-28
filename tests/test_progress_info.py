@@ -238,3 +238,15 @@ def test_full_bar_clears_its_time(env):
   assert bar.info_var.get() == "0:05"
   bar.set_progress(100)  # Converted: the time is not kept until the next remaining-time update
   assert bar.info_var.get() == "" and set(text_items(bar)) == {"a.mp4"}
+
+
+def test_bar_border_is_visible(env):
+  """The border is not drawn under the canvas highlight ring (the right edge was invisible)."""
+  bar = vp.CustomProgressBar(env.root, width=600, height=20)
+  bar.winfo_width = lambda: 600 + 2 * int(bar["highlightthickness"])  # Size on screen (the test window is hidden)
+  bar.winfo_height = lambda: 20 + 2 * int(bar["highlightthickness"])
+  bar.draw_progress_bar()
+  ring = int(bar["highlightthickness"])
+  x1, y1, x2, y2 = bar.coords(bar.find_all()[0])  # Border rectangle (drawn first)
+  assert ring <= x1 and x2 < bar.winfo_width() - ring and ring <= y1 and y2 < bar.winfo_height() - ring
+
