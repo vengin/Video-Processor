@@ -22,7 +22,7 @@ A Python GUI application for video files batch processing, with compression and 
 - Optional preserving of the original modification time
 - Configurable file overwrite behavior (Skip/Overwrite/Rename)
 - Unicode (e.g. Cyrillic) file names, also in the log file (UTF-8)
-- Resizable window
+- Resizable window; its size and position (also maximized) are remembered between sessions
 - Settings persistence between sessions (saves its configuration in a config file)
 
 ## Requirements
@@ -52,6 +52,7 @@ The configuration includes:
 - Overwrite options
 - Encoding preset and the Preset3: Custom options
 - Preserve original modification time and Show remaining time preferences
+- Window size and position (`window_geometry`) and whether it is maximized (`window_state`). If the saved position is on no monitor any more (e.g. a monitor was disconnected), the window opens at the default position with the saved size
 
 The configuration is saved when the application is closed. To edit `video_processor_config.ini` by hand (e.g. the FFmpeg path, which has no field in the window), close the application first; otherwise it writes its own values back when it closes.
 
