@@ -92,7 +92,11 @@ Skipped and cancelled files are not listed. The summary and the list are also wr
 
 Each thread has its own progress bar showing the file it converts; the overall progress bar shows the progress of the whole run (by video duration) and the number of finished files.
 
-With **Show remaining time** enabled (default), every progress bar shows the remaining time at its right edge: the time until that file is finished, and on the overall bar the time until the whole run is finished. The times are estimated from the measured encoding speed and take into account that files speed up when other files finish and that waiting files start later. They appear a few seconds after the start (once the speed is measured) and count down steadily. A paused file shows no remaining time, and neither does the overall bar while a file is paused. With the option disabled, nothing is calculated.
+With **Show remaining time** enabled (default), every progress bar shows the remaining time at its right edge: the time until that file is finished, and on the overall bar the time until the whole run is finished. The times are simple estimates from the encoding speed measured over the last few seconds:
+- a file: its remaining video / its own recent speed
+- overall: once every file left is converting and shows its own time, the longest file time (with one file left, exactly its time); before that (files waiting, or a file that just started): all remaining video / the recent speed of all files together (but at least the longest file time)
+
+Speed changes are not predicted (e.g. files getting faster when other files finish, which depends on the CPU): the times follow them within a few seconds. A file's time appears about 3 seconds after it starts; the overall time, once shown, stays until the run is finished. The times change once a second and are rounded up: a file shows at least 0:01 until it is finished. A paused file shows no remaining time, and neither does the overall bar while a file is paused; after a pause the file's speed is measured again (its time is back about 3 seconds later). With the option disabled, nothing is calculated.
 
 ## Interaction
 

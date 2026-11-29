@@ -1,5 +1,9 @@
-"""Progress bars show the remaining time, per file and overall, from a simulation of the rest of the run."""
+"""Progress bars show the remaining time, per file and overall, from the recently measured speeds:
+a file: its remaining video / its own recent speed; overall: once every file left runs and has its own
+time, the longest file time, else all remaining video / the recent speed of all files (at least the
+longest file time). A paused file shows none, and neither does the run while a file is paused."""
 import re
+import time
 
 import pytest
 
@@ -9,7 +13,7 @@ import video_processor as vp
 @pytest.fixture
 def short_spans(monkeypatch):
   monkeypatch.setattr(vp, "RATE_MIN_SPAN", 0.0)  # Short fake runs
-  monkeypatch.setattr(vp, "SPEED_MIN_SPAN", 0.0)
+  monkeypatch.setattr(vp, "TIME_LEFT_INTERVAL", 0.0)
 
 
 @pytest.mark.parametrize("seconds, text", [
@@ -21,25 +25,25 @@ def test_format_eta(seconds, text):
 
 def test_time_left_text():
   assert vp.time_left_text(75) == "1:15"
+  assert vp.time_left_text(74.2) == "1:15"  # Rounded up
   assert vp.time_left_text(3725) == "1:02:05"
   assert vp.time_left_text(None) == ""  # Unknown
   assert vp.time_left_text(0) == ""     # Nothing left
-  assert vp.time_left_text(0.4) == ""   # Not '0:00'
-  assert vp.time_left_text(0.6) == "0:01"
+  assert vp.time_left_text(0.001) == "0:01"  # Not '0:00'
   assert vp.time_left_text(-1) == ""
 
 
 def test_rate_meter_follows_recent_speed():
   meter = vp.RateMeter(window=10, min_span=0)
-  assert meter.rate() == 0  # Not measurable yet
+  assert meter.rate() == 0 and meter.time_left(30) is None  # Not measurable yet
   meter.add(0, 0)
   meter.add(10, 10)  # 1 s/s
-  assert meter.rate() == 1
+  assert meter.rate() == 1 and meter.time_left(30) == 30
   meter.add(11, 20)
   meter.add(12, 30)  # Now 10 s/s: within the window the rate is mixed
   assert meter.rate() == 30 / 12
   meter.add(25, 160)  # 10 s/s for 13 s: samples older than the window are dropped
-  assert meter.rate() == 10
+  assert meter.rate() == 10 and meter.time_left(100) == 10
   meter.add(26, 160)  # Stalled: rate still from the window, not 0
   assert meter.rate() == 130 / 14
 
@@ -48,59 +52,149 @@ def test_rate_meter_needs_a_minimum_span():
   meter = vp.RateMeter(window=10, min_span=3)
   meter.add(0, 0)
   meter.add(1, 100)  # Only 1 s measured (e.g. ffmpeg start-up): not used
-  assert meter.rate() == 0
+  assert meter.rate() == 0 and meter.time_left(1000) is None
   meter.add(3, 600)
-  assert meter.rate() == 200
+  assert meter.rate() == 200 and meter.time_left(1000) == 5
 
 
-def learned(model, n, speed, t0=0.0):
-  """Lets model measure `speed` per file with n files running (from t0 for 10 s)."""
-  model.add(t0, n, 0)
-  model.add(t0 + 10, n, n * speed * 10)
-
-
-def test_speed_model_learns_per_number_of_files():
-  model = vp.SpeedModel()
-  assert model.speed(4) is None  # Nothing measured yet
-  learned(model, 6, 7)
-  assert model.speed(6) == pytest.approx(7)
-  assert model.speed(12) == pytest.approx(3.5)  # More files: the total speed is shared
-  assert model.speed(5) == pytest.approx(8.4)  # Fewer files: same total speed (42) ...
-  assert model.speed(1) == pytest.approx(7 * 6 ** 0.5)  # ... but one file at most sqrt(6) times faster
-  learned(model, 2, 17, t0=100)  # Measured later in the run: used from now on
-  assert model.speed(2) == pytest.approx(17)
-  assert model.speed(1) == pytest.approx(17 * 2 ** 0.5)
-  assert model.speed(6) == pytest.approx(7)
-
-
-def test_simulation_speeds_up_files_when_others_finish():
-  speed = {2: 100, 1: 150}.get
-  finish, total = vp.simulate_finish_times({"a": (1000, 1.0), "b": (500, 1.0)}, [], speed)
-  # Both at 100/s until b finishes (5 s); then a alone at 150/s: 500 left -> 3.33 s
-  assert finish["b"] == pytest.approx(5)
-  assert finish["a"] == pytest.approx(5 + 500 / 150)
-  assert total == pytest.approx(finish["a"])
-
-
-def test_simulation_starts_pending_files_and_uses_file_factors():
-  speed = lambda n: 100.0
-  finish, total = vp.simulate_finish_times({"a": (1000, 2.0), "b": (100, 1.0)}, [300, 50], speed)
-  assert finish["a"] == pytest.approx(5)    # 200/s
-  assert finish["b"] == pytest.approx(1)
-  assert set(finish) == {"a", "b"} and total == pytest.approx(5)
-  finish, total = vp.simulate_finish_times({"b": (100, 1.0)}, [300, 600], speed)
-  assert finish == {"b": pytest.approx(1)} and total == pytest.approx(10)
-
-
-def test_shown_time_counts_down_steadily(env):
+@pytest.fixture
+def timing(env, monkeypatch):
+  """The app with its settings taken (remaining time on), an overall bar and times shown at every call."""
   app = env.app
-  assert app.steady_time_left("a", 100.0, now=0.0) == 100.0
-  assert app.steady_time_left("a", 98.5, now=1.0) == 99.0   # Close to 100 - 1: keep counting down
-  assert app.steady_time_left("a", 98.9, now=2.0) == 98.0   # Never ticks up by a little
-  assert app.steady_time_left("a", 80.0, now=3.0) == 80.0   # Real change: follow at once
-  assert app.steady_time_left("a", None, now=4.0) is None   # Unknown: nothing shown
-  assert app.steady_time_left("b", 3.0, now=0.0) == 3.0
-  assert app.steady_time_left("b", 0.0, now=1.0) == 0.0     # Converted (100%): no stale 0:02 countdown
+  app.settings = app.snapshot_settings()
+  assert app.settings.show_remaining_time
+  app.total_progress = vp.CustomProgressBar(env.root, width=600, height=20)
+  monkeypatch.setattr(vp, "TIME_LEFT_INTERVAL", 0.0)
+  return app
+
+
+def running(app, *files, waiting=()):
+  """Sets the running files: (name, output duration, converted so far, recent speed, seconds since
+  ffmpeg reported it); returns their bars."""
+  bars = {}
+  now = time.monotonic()
+  for name, dst_time, processed, rate, age in files:
+    bars[name] = vp.CustomProgressBar(app.master, width=600, height=20)
+    app.running_files[name] = {"bar": bars[name], "dst_time": dst_time, "processed": processed, "rate": rate,
+                               "reported": now - age}
+    app.processed_seconds_arr[name] = processed
+  app.pending_files.update({f"wait{i}": d for i, d in enumerate(waiting)})
+  return bars
+
+
+def all_files_speed(app, rate):
+  """The speed of all files together, measured over the last 5 s (the app adds the latest sample)."""
+  app.total_meter = vp.RateMeter(min_span=0)
+  app.total_meter.add(time.monotonic() - 5, sum(app.processed_seconds_arr.values()) - 5 * rate)
+
+
+def test_file_time_is_its_remaining_video_over_its_speed(timing):
+  bars = running(timing, ("a", 1000, 400, 100, 0.0), ("b", 1000, 900, 50, 0.0), ("c", 1000, 100, 0, 0.0))
+  timing.update_time_left(run_finished=False)
+  assert bars["a"].info_var.get() == "0:06"  # 600 s of video at 100 s/s
+  assert bars["b"].info_var.get() == "0:02"
+  assert bars["c"].info_var.get() == ""  # Speed not measured yet
+
+
+def test_file_time_counts_down_between_ffmpeg_reports(timing):
+  # ffmpeg reports about every 0.5 s: the time since its last report is already gone
+  bars = running(timing, ("a", 1000, 400, 100, 2.5))
+  timing.update_time_left(run_finished=False)
+  assert bars["a"].info_var.get() == "0:04"  # 6 s - 2.5 s, rounded up
+
+
+def test_file_shows_at_least_one_second_until_it_is_finished(timing):
+  # At 100% (or past its estimate) a file still being finished by ffmpeg shows 0:01, not nothing
+  bars = running(timing, ("done", 1000, 1000, 100, 0.0), ("late", 1000, 900, 100, 5.0))
+  timing.update_time_left(run_finished=False)
+  assert bars["done"].info_var.get() == "0:01"
+  assert bars["late"].info_var.get() == "0:01"
+  bars["done"].set_progress(100)  # A full bar keeps it
+  assert bars["done"].info_var.get() == "0:01"
+
+
+def test_overall_time_without_waiting_files_is_the_longest_file_time(timing):
+  running(timing, ("a", 1000, 400, 100, 0.0), ("b", 1000, 100, 100, 0.0))
+  timing.total_meter = vp.RateMeter(min_span=0)
+  timing.total_meter.add(time.monotonic() - 5, 0)  # All files together: 100 s/s (would give 0:15)
+  timing.update_time_left(run_finished=False)
+  assert timing.total_progress.info_var.get() == "0:09"  # b: 900 s at 100 s/s
+
+
+def test_overall_time_with_waiting_files_uses_the_speed_of_all_files(timing):
+  running(timing, ("a", 1000, 500, 100, 0.0), waiting=[1950])
+  timing.total_meter = vp.RateMeter(min_span=0)
+  timing.total_meter.add(time.monotonic() - 5, 0)  # 500 s converted in 5 s: 100 s/s
+  timing.update_time_left(run_finished=False)
+  assert timing.total_progress.info_var.get() == "0:25"  # (500 + 1950) s at 100 s/s
+
+
+def test_overall_time_with_waiting_files_is_at_least_the_longest_file_time(timing):
+  running(timing, ("a", 10000, 500, 100, 0.0), waiting=[100])
+  timing.total_meter = vp.RateMeter(min_span=0)
+  timing.total_meter.add(time.monotonic() - 1, 0)  # 500 s/s together: 21 s
+  timing.update_time_left(run_finished=False)
+  assert timing.total_progress.info_var.get() == "1:35"  # a alone needs 95 s
+
+
+def test_overall_time_counts_a_file_that_has_no_time_yet(timing):
+  # b just started (no speed of its own yet): the overall is not just a's time
+  running(timing, ("a", 1000, 900, 100, 0.0), ("b", 1000, 0, 0, 0.0))
+  all_files_speed(timing, 120)
+  timing.update_time_left(run_finished=False)
+  assert timing.total_progress.info_var.get() == "0:10"  # (100 + 1000) s at 120 s/s, not a's 0:01
+
+
+def test_overall_time_is_shown_while_the_last_file_has_no_time_yet(timing):
+  # The last file started less than 3 s ago, the other files are finished
+  bars = running(timing, ("last", 1000, 300, 0, 0.0))
+  all_files_speed(timing, 150)
+  timing.update_time_left(run_finished=False)
+  assert bars["last"].info_var.get() == ""
+  assert timing.total_progress.info_var.get() == "0:05"  # 700 s at 150 s/s
+
+
+def test_overall_time_is_shown_between_two_files(timing):
+  # 1 thread: the previous file finished, the next one is not running yet
+  running(timing, waiting=[1000])
+  all_files_speed(timing, 120)
+  timing.update_time_left(run_finished=False)
+  assert timing.total_progress.info_var.get() == "0:09"  # 1000 s at 120 s/s
+
+
+def test_paused_file_shows_no_time_and_neither_does_the_run(timing):
+  bars = running(timing, ("a", 1000, 400, 100, 0.0), ("b", 1000, 100, 100, 0.0))
+  all_files_speed(timing, 200)
+  bars["a"].paused.set(True)  # As toggle_pause() does
+  timing.update_time_left(run_finished=False)
+  assert bars["a"].info_var.get() == ""  # When it continues is not known ...
+  assert timing.total_progress.info_var.get() == ""  # ... so neither when the run ends
+  assert bars["b"].info_var.get() == "0:09"  # The other file goes on
+
+
+def test_shown_times_change_once_per_interval(timing, monkeypatch):
+  monkeypatch.setattr(vp, "TIME_LEFT_INTERVAL", 60.0)
+  bars = running(timing, ("a", 1000, 400, 100, 0.0))
+  timing.update_time_left(run_finished=False)
+  assert bars["a"].info_var.get() == "0:06"
+  timing.running_files["a"]["processed"] = 700
+  timing.update_time_left(run_finished=False)
+  assert bars["a"].info_var.get() == "0:06"  # Not yet
+  timing.update_time_left(run_finished=True)  # The end of the run is shown at once
+  assert bars["a"].info_var.get() == "" and timing.total_progress.info_var.get() == ""
+
+
+def test_overall_time_stays_between_its_updates(timing, monkeypatch):
+  # The overall bar's '40%  0/1' text changes more often than its remaining time: it must not clear it
+  monkeypatch.setattr(vp, "TIME_LEFT_INTERVAL", 60.0)
+  running(timing, ("a", 1000, 400, 100, 0.0))
+  timing.total_dst_seconds, timing.total_files = 1000, 1
+  timing.update_total_progress(force=True)
+  assert timing.total_progress.info_var.get() == "0:06"
+  timing.running_files["a"]["processed"] = timing.processed_seconds_arr["a"] = 500
+  timing.update_total_progress(force=True)  # Within the interval: the text is updated, the time kept
+  assert timing.total_progress.filename_var.get() == "50%  0/1"
+  assert timing.total_progress.info_var.get() == "0:06"
 
 
 def record_info(monkeypatch):
@@ -169,8 +263,42 @@ def test_info_is_right_aligned_and_does_not_move_the_name(env):
   assert bar.info_var.get() == "" and set(text_items(bar)) == {"c.mp4"}
 
 
+def test_a_file_counts_as_waiting_until_it_is_running(make_app, monkeypatch, short_spans):
+  """A starting file stays waiting until it runs (its video always counts in the overall time);
+  a file that does not run (skipped when processed) is no longer waiting."""
+  env = make_app({"n_threads": 1})
+  for name in ("a_late.mp4", "b.mp4", "c.mp4"):
+    env.video(name, duration=80000, steps=4, step_delay=0.1)
+  app = env.app
+  original_start = app.start_process_files_threads
+
+  def start_after_creating_output():
+    (env.dst / "a_late.mp4").write_text("late")  # Appears after the scan: skipped
+    original_start()
+  monkeypatch.setattr(app, "start_process_files_threads", start_after_creating_output)
+  starting = {}
+  original_monitor = vp.VideoProcessor.monitor_progress
+
+  def monitor_progress(self, process, progress_bar, dst_time, relative_path):
+    starting[relative_path] = sorted(self.pending_files)  # ffmpeg started, progress not yet monitored
+    return original_monitor(self, process, progress_bar, dst_time, relative_path)
+  monkeypatch.setattr(vp.VideoProcessor, "monitor_progress", monitor_progress)
+  both = []
+  original_update = app.update_time_left
+
+  def update_time_left(run_finished):
+    both.extend(set(app.running_files) & set(app.pending_files))
+    original_update(run_finished)
+  monkeypatch.setattr(app, "update_time_left", update_time_left)
+  env.run()
+  assert "3 Files Total: 2 Processed, 1 Skipped" in env.status(), env.status()
+  assert starting == {"b.mp4": ["b.mp4", "c.mp4"], "c.mp4": ["c.mp4"]}
+  assert both == []  # Never waiting and running at once
+  assert app.pending_files == {} and app.running_files == {}
+
+
 def test_overall_time_equals_last_file_time(make_app, monkeypatch, short_spans):
-  """With no file waiting, the overall time is exactly the largest time of the running files."""
+  """Once every file left runs and has its own time, the overall time is exactly the largest of them."""
   env = make_app({"n_threads": 2})
   env.video("long.mp4", duration=400000, steps=12, step_delay=0.2)
   env.video("short.mp4", duration=100000, steps=4, step_delay=0.2)
@@ -181,7 +309,7 @@ def test_overall_time_equals_last_file_time(make_app, monkeypatch, short_spans):
   def update_time_left(run_finished):
     original(run_finished)
     files = [bar.info_var.get() for bar in app.progress_bars if bar.info_var.get()]
-    if not app.pending_files and files:
+    if not app.pending_files and files and len(files) == len(app.running_files):
       checked.append((app.total_progress.info_var.get(), files))
   monkeypatch.setattr(app, "update_time_left", update_time_left)
   env.run()
@@ -190,7 +318,7 @@ def test_overall_time_equals_last_file_time(make_app, monkeypatch, short_spans):
     assert total == max(files, key=lambda text: [int(x) for x in text.split(":")]), checked
 
 
-def test_paused_file_shows_no_time_and_neither_does_the_run(make_app, monkeypatch, short_spans):
+def test_paused_file_in_a_run_shows_no_time_and_neither_does_the_run(make_app, monkeypatch, short_spans):
   env = make_app({"n_threads": 2})
   env.video("a.mp4", duration=80000, steps=8, step_delay=0.2)
   env.video("b.mp4", duration=80000, steps=8, step_delay=0.2)
@@ -212,29 +340,67 @@ def test_paused_file_shows_no_time_and_neither_does_the_run(make_app, monkeypatc
   assert all(paused == "" and total == "" for paused, total, _ in seen), seen
 
 
-def test_full_bar_shows_no_time(make_app, monkeypatch, short_spans):
-  """After each GUI update (what the user sees) a full bar never shows a remaining time."""
+def test_continued_file_measures_its_speed_afresh(make_app, monkeypatch):
+  """After a pause the file's speed is measured again (RATE_MIN_SPAN): the pause does not make it
+  look slow, and no stale time is shown before that."""
+  monkeypatch.setattr(vp, "RATE_MIN_SPAN", 1.0)
+  monkeypatch.setattr(vp, "TIME_LEFT_INTERVAL", 0.0)
+  env = make_app({"n_threads": 1})
+  env.video("a.mp4", duration=80000, steps=40, step_delay=0.1)
+  app = env.app
+  seen = []  # (time, paused, file time, overall time)
+  pause = {}
+  original = app.update_time_left
+
+  def update_time_left(run_finished):
+    original(run_finished)
+    bars, now = app.progress_bars, time.monotonic()
+    if not bars or not app.running_files:
+      return
+    bar = bars[0]
+    if "at" not in pause and bar.info_var.get():  # Its time is shown: right-click
+      app.toggle_pause(bar)
+      pause["at"] = now
+    elif "at" in pause and "resumed" not in pause and now - pause["at"] >= 1.5:  # Right-click again
+      app.toggle_pause(bar)
+      pause["resumed"] = now
+    seen.append((now, bar.paused.get(), bar.info_var.get(), app.total_progress.info_var.get()))
+  monkeypatch.setattr(app, "update_time_left", update_time_left)
+  env.run()
+  assert "resumed" in pause, seen
+  during = [(file, total) for t, paused, file, total in seen if pause["at"] < t < pause["resumed"]]
+  assert during and all(file == "" and total == "" for file, total in during), during
+  after = [t for t, paused, file, _ in seen if t > pause["resumed"] and file]
+  assert after, seen
+  assert after[0] - pause["resumed"] >= 0.9, seen  # Measured afresh for RATE_MIN_SPAN first
+
+
+def seen_full(seen):
+  """(progress, info) of the full bars in seen."""
+  return [(progress, info) for _, progress, info in seen if progress >= 100]
+
+
+def test_remaining_time_stays_until_the_file_is_finished(make_app, monkeypatch, short_spans):
+  """After its last progress report (bar full) ffmpeg still needs 1.5 s (the fake's hang), longer
+  than estimated: the bar keeps 0:01 until the file is finished, then the time is removed."""
   seen = []
   original = vp.VideoProcessor.process_gui_queue
 
   def process_gui_queue(self):
     original(self)
-    seen.extend((bar.progress_var.get(), bar.info_var.get()) for bar in self.progress_bars)
+    if self.progress_bars:
+      bar = self.progress_bars[0]
+      seen.append((time.monotonic(), bar.progress_var.get(), bar.info_var.get()))
   monkeypatch.setattr(vp.VideoProcessor, "process_gui_queue", process_gui_queue)
-  env = make_app({"n_threads": 1})
-  env.video("a.mp4", duration=80000, steps=12, step_delay=0.2)
-  env.video("b.mp4", duration=80000, steps=12, step_delay=0.2)
+  env = make_app({"tempo": 2.0, "n_threads": 1})
+  env.video("a.mp4", duration=80000, steps=4, step_delay=0.2, hang=1.5)
   env.run()
-  assert [info for _, info in seen if info]  # Times were shown ...
-  assert not [(p, i) for p, i in seen if p >= 100 and i], seen  # ... but never on a full bar
-
-
-def test_full_bar_clears_its_time(env):
-  bar = vp.CustomProgressBar(env.root, width=600, height=20)
-  bar.set_display_text("a.mp4")
-  bar.set_progress(90)
-  bar.set_info("0:05")
-  bar.set_progress(99)
-  assert bar.info_var.get() == "0:05"
-  bar.set_progress(100)  # Converted: the time is not kept until the next remaining-time update
-  assert bar.info_var.get() == "" and set(text_items(bar)) == {"a.mp4"}
+  infos = [info for _, _, info in seen]
+  assert "0:01" in infos and infos[-1] == "", infos  # Finished: removed
+  last = len(infos) - 1 - infos[::-1].index("0:01")  # The final 0:01 run, up to the end of the file
+  first = last
+  while first > 0 and infos[first - 1] == "0:01":
+    first -= 1
+  assert seen[last][0] - seen[first][0] >= 1.0, seen  # Kept during (most of) the 1.5 s
+  assert set(infos[last + 1:]) == {""}  # Not shown again
+  assert not [(p, i) for p, i in seen_full(seen) if i not in ("", "0:01")], seen  # A full bar: at most 0:01
