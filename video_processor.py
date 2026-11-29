@@ -581,7 +581,7 @@ class VideoProcessor:
     self.n_threads = tk.IntVar(value=DFLT_N_THREADS)
 
     # Load application configuration
-    self.config = configparser.ConfigParser()
+    self.config = configparser.ConfigParser(strict=False)  # A key given twice: its last value (see load_config)
     self.normal_geometry = None  # "WxH+X+Y" of the normal (not maximized) window; saved as window_geometry
     self.window_zoomed = False  # Maximized; saved as window_state
     self.load_config()
@@ -681,9 +681,17 @@ class VideoProcessor:
 
   #############################################################################
   def load_config(self):
-    """Loads config from video_processor_config.ini. Missing or invalid keys keep their defaults."""
-    if not self.config.read(DFLT_CONFIG_FILE):
-      logging.warning("Config file not found. Using defaults.")
+    """Loads config from video_processor_config.ini. Missing or invalid keys keep their defaults. The
+    app always starts, also with a file that a git merge or a hand edit broke: a key given twice uses
+    its last value, unreadable lines (e.g. conflict markers) are ignored and logged. Closing the app
+    saves a clean file."""
+    try:
+      if not self.config.read(DFLT_CONFIG_FILE):
+        logging.warning("Config file not found. Using defaults.")
+    except configparser.Error as err:  # The readable lines are loaded all the same
+      logging.warning(f"Lines in the config file that could not be read (ignored):\n{err}")
+      # configparser keeps a line like '=======' as a key without a name: saved, it would spoil the key above it
+      self.config.remove_option(self.config.default_section, "")
     section = self.config['DEFAULT']
 
     def load(key, var, get, is_valid=lambda value: True, to_var=lambda value: value):

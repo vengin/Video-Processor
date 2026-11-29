@@ -119,6 +119,52 @@ def test_save_config_round_trips_all_settings(make_app):
   assert settings(restarted.app) == before
 
 
+def append_to_config(text):
+  """before_app for make_app: adds raw lines to the test config, as a git merge or a hand edit can."""
+  def before(root):
+    with open(vp.DFLT_CONFIG_FILE, "a") as f:
+      f.write(text)
+  return before
+
+
+def test_a_key_given_twice_uses_its_last_value_and_is_saved_once(make_app):
+  env = make_app(CUSTOM, before_app=append_to_config("n_threads = 4\n"))  # CUSTOM has n_threads = 3
+  assert settings(env.app) == expected(env, n_threads=4)
+
+  env.app.on_closing()  # The saved file has the key once
+  assert [line.split("=")[0].strip() for line in env.cfg_path.read_text().splitlines()].count("n_threads") == 1
+  restarted = make_app(config=False)
+  assert settings(restarted.app) == expected(env, n_threads=4)
+
+
+def test_unreadable_lines_are_ignored_and_logged_and_the_rest_loads(make_app, caplog):
+  # Git conflict markers, as left in the file by a merge (e.g. git stash pop) that could not combine changes
+  markers = "<<<<<<< Updated upstream\nn_threads = 4\n=======\nn_threads = 5\n>>>>>>> Stashed changes\n"
+  with caplog.at_level(logging.WARNING):
+    env = make_app(CUSTOM, before_app=append_to_config(markers))
+
+  assert settings(env.app) == expected(env, n_threads=5)
+  logged = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+  assert [m for m in logged if "<<<<<<< Updated upstream" in m and ">>>>>>> Stashed changes" in m], logged
+
+  env.app.on_closing()  # Saves a clean file: it reads back without a warning
+  caplog.clear()
+  with caplog.at_level(logging.WARNING):
+    restarted = make_app(config=False)
+  assert settings(restarted.app) == expected(env, n_threads=5)
+  assert not [r for r in caplog.records if r.levelno >= logging.WARNING and "config" in r.getMessage().lower()]
+
+
+def test_a_config_without_its_section_header_uses_defaults_and_is_logged(make_app, caplog):
+  def write(root):
+    with open(vp.DFLT_CONFIG_FILE, "w") as f:
+      f.write("tempo = 1.25\n")
+  with caplog.at_level(logging.WARNING):
+    env = make_app(config=False, before_app=write)
+  assert settings(env.app) == DEFAULTS
+  assert any("tempo = 1.25" in r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING)
+
+
 def test_first_run_saves_defaults_that_load_back_cleanly(make_app):
   env = make_app(config=False)
   env.app.on_closing()
