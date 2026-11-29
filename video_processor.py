@@ -901,6 +901,9 @@ class VideoProcessor:
     n_thread_values = list(range(1, DFLT_N_THREADS_MAX+1))  # Creates a list from 1 to DFLT_N_THREADS_MAX
     self.n_threads_combo = ttk.Combobox(threads_frame, textvariable=self.n_threads, values=n_thread_values, width=3, state="readonly")
     self.n_threads_combo.pack(side=tk.LEFT)
+    # How many threads this PC can run at once (logical processors, as in Task Manager)
+    if os.cpu_count():
+      ttk.Label(threads_frame, text=f"{os.cpu_count()} Logical Processors").pack(side=tk.LEFT, padx=(20, 0))
 
     # File options in row 4
     ttk.Label(self.master, text="File Overwrite Options:").grid(row=4, column=0, sticky=tk.W, padx=5)

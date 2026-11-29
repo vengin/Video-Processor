@@ -64,7 +64,7 @@ The configuration is saved when the application is closed. To edit `video_proces
    - Relative paths are resolved starting from the directory where the script itself is located.
 3. Adjust tempo value (0.1-2.0, where 1.0 is normal speed)
 4. Enable "Adjust FPS" when Tempo > 1 to keep the output smooth by increasing FPS proportionally (for example, 24 fps @ Tempo 1.5 -> 36 fps)
-5. Choose number of processing threads (1-16)
+5. Choose number of processing threads (1-16); the number of logical processors of the PC is shown next to it
 6. Select file overwrite behavior:
    - Skip existing files
    - Overwrite existing files
@@ -118,7 +118,7 @@ With **Show remaining time** enabled (default), every progress bar shows the rem
   - < 1.0: Slower playback
   - 1.0: Normal speed
   - \> 1.0: Faster playback
-- **Threads**: 1-16 concurrent processing threads
+- **Threads**: 1-16 concurrent processing threads ("N Logical Processors" next to it shows how many the CPU can run at once)
 - **Adjust FPS**: when enabled and Tempo > 1, the output framerate is increased proportionally to avoid jerkiness (e.g. 24 → 36 fps at 1.5× speed)
 - **FPS**: enable the FPS checkbox to set a specific output framerate via the FPS entry
 - **Preserve Original Modification Time**: If checked, each output file gets the modification time of its source file
