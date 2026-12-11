@@ -14,6 +14,9 @@ import time
 import logging
 import psutil
 import tempfile
+import ctypes
+import sys
+import uuid
 import shutil
 import re
 import collections
@@ -230,6 +233,137 @@ class RateMeter:
 
 
 #############################################################################
+class TaskbarProgress:
+  """Overall progress on the window's taskbar button (Windows ITaskbarList3; main thread only):
+  green while processing, yellow while paused, red after failures or Cancel, none when idle.
+  Does nothing where it is not available (not Windows, COM error): it never disturbs a run."""
+  NOPROGRESS, NORMAL, ERROR, PAUSED = 0, 2, 4, 8  # TBPF_* states
+  CLSID_TASKBARLIST = "56FDF344-FD6D-11d0-958A-006097C9A090"
+  IID_ITASKBARLIST3 = "EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF"
+  HR_INIT, SET_PROGRESS_VALUE, SET_PROGRESS_STATE = 3, 9, 10  # ITaskbarList3 vtable indexes
+
+  def __init__(self, window):
+    self.window = window
+    self.state = self.NOPROGRESS
+    self.value = None  # Percent shown (None: no progress shown)
+    self._taskbar = None  # ITaskbarList3 pointer, created on first use (see _com)
+    self._unavailable = sys.platform != "win32"
+
+  def start(self):
+    """A run started: green, empty."""
+    self._set(self.NORMAL, 0)
+
+  def set_value(self, percent):
+    """Overall progress (0..100) of the run; ignored when no run is shown (e.g. after clear())."""
+    if self.state != self.NOPROGRESS:
+      self._set(self.state, percent)
+
+  def set_paused(self, paused):
+    """Yellow while a file is paused, green again when none is (only while the bar is green/yellow)."""
+    if paused and self.state == self.NORMAL:
+      self._set(self.PAUSED, None)
+    elif not paused and self.state == self.PAUSED:
+      self._set(self.NORMAL, None)
+
+  def error(self):
+    """The run had failures or was cancelled: red at the progress reached, until the next run."""
+    self._set(self.ERROR, None)
+
+  def clear(self):
+    """No progress on the taskbar button."""
+    self._set(self.NOPROGRESS, None)
+
+  def flash(self):
+    """Flashes the taskbar button (when the window is not in front), e.g. when a run finished."""
+    self._flash()
+
+  def _set(self, state, percent):
+    state_changed = state != self.state
+    if state_changed:
+      self.state = state
+      self._show_state(state)
+    if state == self.NOPROGRESS:
+      self.value = None
+    elif percent is not None:
+      percent = max(0, min(100, int(round(percent))))
+      if percent != self.value or state_changed:
+        self.value = percent
+        self._show_value(percent)
+
+  # Windows calls (replaced by a recording fake in the tests)
+  def _hwnd(self):
+    """Handle of the top-level window (the taskbar button's window), None if it is gone."""
+    try:
+      return int(self.window.wm_frame(), 16)
+    except (tk.TclError, ValueError, AttributeError):
+      return None
+
+  def _com(self):
+    """The ITaskbarList3 object; None if not available (only tried once)."""
+    if self._taskbar is None and not self._unavailable:
+      try:
+        ole32 = ctypes.WinDLL("ole32")  # Own instance: argtypes do not affect other users
+        ole32.CoInitializeEx.argtypes = (ctypes.c_void_p, ctypes.c_ulong)
+        ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED; already initialised: fine
+        ole32.CoCreateInstance.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong,
+                                           ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+        ole32.CoCreateInstance.restype = ctypes.HRESULT  # Failure: OSError
+        guid = lambda s: (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID(s).bytes_le)
+        taskbar = ctypes.c_void_p()
+        ole32.CoCreateInstance(guid(self.CLSID_TASKBARLIST), None, 1,  # CLSCTX_INPROC_SERVER
+                               guid(self.IID_ITASKBARLIST3), ctypes.byref(taskbar))
+        self._taskbar = taskbar
+        self._call(self.HR_INIT, ())
+      except Exception as e:
+        logging.debug(f"Taskbar progress not available: {e}")
+        self._taskbar = None
+        self._unavailable = True
+    return self._taskbar
+
+  def _call(self, index, argtypes, *args):
+    """Calls method number `index` of the ITaskbarList3 vtable (an HRESULT failure raises OSError)."""
+    vtable = ctypes.cast(self._taskbar, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    method = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, *argtypes)(vtable[index])
+    method(self._taskbar, *args)
+
+  def _send(self, index, argtypes, *args):
+    hwnd = self._hwnd() if self._com() is not None else None
+    if hwnd is None:
+      return
+    try:
+      self._call(index, argtypes, hwnd, *args)
+    except Exception as e:  # E.g. the taskbar button does not exist (yet)
+      logging.debug(f"Taskbar progress update failed: {e}")
+
+  def _show_state(self, state):
+    self._send(self.SET_PROGRESS_STATE, (ctypes.c_void_p, ctypes.c_int), state)
+
+  def _show_value(self, percent):
+    self._send(self.SET_PROGRESS_VALUE, (ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_ulonglong), percent, 100)
+
+  def _flash(self):
+    if sys.platform != "win32":
+      return
+    hwnd = self._hwnd()
+    if hwnd is None:
+      return
+    try:
+      from ctypes import wintypes
+
+      class FLASHWINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("hwnd", wintypes.HWND), ("dwFlags", wintypes.DWORD),
+                    ("uCount", wintypes.UINT), ("dwTimeout", wintypes.DWORD)]
+      user32 = ctypes.WinDLL("user32")
+      user32.GetForegroundWindow.restype = wintypes.HWND
+      if user32.GetForegroundWindow() == hwnd:
+        return  # The user is looking at the window already
+      info = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 2, 1, 0)  # FLASHW_TRAY, once
+      user32.FlashWindowEx.argtypes = (ctypes.POINTER(FLASHWINFO),)
+      user32.FlashWindowEx(ctypes.byref(info))
+    except Exception as e:
+      logging.debug(f"Taskbar flash failed: {e}")
+
+
 class CustomProgressBar(tk.Canvas):
   """
   Custom progress bar class for displaying processing progress.
@@ -617,6 +751,7 @@ class VideoProcessor:
 
     self.gui_pump_id = None  # after() id of the scheduled process_gui_queue() call
     self.finish_processing_lock = threading.Lock()  # Lock for finish_processing guard
+    self.taskbar = TaskbarProgress(master)  # Overall progress on the taskbar button
 
     # Using this flag for more gracefull shutdown, if closing application while files are still processed
     self._shutdown_event = threading.Event() # False
@@ -1586,6 +1721,8 @@ class VideoProcessor:
       try:
         self.total_progress.set_progress(total_progress_percentage)
         self.total_progress.set_display_text(total_progress_message, clear_info=False)  # ETA: update_time_left
+        self.taskbar.set_value(total_progress_percentage)
+        self.update_taskbar_paused()  # E.g. a paused file was cancelled
         self.update_time_left(run_finished=files_done >= self.total_files)
       except tk.TclError:
         logging.debug("GUI already closed, skipping progress update")
@@ -1596,6 +1733,7 @@ class VideoProcessor:
         total_progress_message = f"100%  {files_done}/{self.total_files}"
         self.total_progress.set_progress(100)
         self.total_progress.set_display_text(total_progress_message)
+        self.taskbar.set_value(100)
 
 
   #############################################################################
@@ -2204,6 +2342,7 @@ class VideoProcessor:
     self.run_button.config(state=tk.DISABLED)
     self.show_remaining_time_cb.state(["disabled"])  # This run uses the snapshot value
     self.cancel_button.config(state=tk.NORMAL)
+    self.taskbar.start()
     self.update_status("Scanning source files...")
 
     # Find, count and queue all video files in a background thread (ffprobe per file), so the
@@ -2427,6 +2566,15 @@ class VideoProcessor:
       total_progress_message = f"100%  {self.files_done()}/{self.total_files}"
       self.total_progress.set_progress(100)
       self.total_progress.set_display_text(total_progress_message)
+
+    # Taskbar button: red at the progress reached after failures or Cancel; cleared after success
+    if self.cancel_requested or self.error_files:
+      if not self.cancel_requested:
+        self.taskbar.set_value(100)
+      self.taskbar.error()
+    else:
+      self.taskbar.clear()
+      self.taskbar.flash()
 
     # Clear the threads list
     self.threads.clear()
@@ -2678,6 +2826,12 @@ class VideoProcessor:
 
 
   #############################################################################
+  def update_taskbar_paused(self):
+    """Taskbar button yellow while a file is paused (a cancelled file does not count), green otherwise."""
+    self.taskbar.set_paused(any(bar.paused.get() and not bar.cancelled.get() for bar in self.progress_bars))
+
+
+  #############################################################################
   def toggle_pause(self, progress_bar):
     """Toggles the paused state of a process."""
     with self.processes_lock:
@@ -2708,6 +2862,7 @@ class VideoProcessor:
           self.update_status(" | Paused", append_to=status_key)
         progress_bar.draw_progress_bar()  # Redraw to reflect color change
         self.next_time_left_update = 0.0  # Remaining times: paused ones go, continued ones come back
+        self.update_taskbar_paused()
       except psutil.NoSuchProcess:
         logging.warning(f"Process with PID {pid} not found for pause/resume.")
       except Exception as e:
